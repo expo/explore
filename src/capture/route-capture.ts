@@ -1088,6 +1088,7 @@ export async function capturePlannedRoutes(options: {
   let setupFailure: unknown;
   let setupControllerError: CaptureBundle["outcomes"][string]["error"];
   let controllerStop: CaptureBundle["outcomes"][string]["error"];
+  let recoveryBudgetExhausted = false;
   /**
    * A setup step that died because the emulator's adb transport dropped or the controller daemon
    * was unreachable says nothing about the app or the configured steps. Once the device answers
@@ -1116,12 +1117,13 @@ export async function capturePlannedRoutes(options: {
    */
   const appLeft = (error: unknown): boolean => toCiError(error).code === "CONTROLLER_IDENTITY_MISMATCH";
   let recoveries = 0;
-  type RestartFailure = "restart-limit" | "time-budget" | "action-budget" | "restart-failed";
+  type RecoveryBudget = "time-budget" | "action-budget";
+  type RestartFailure = "restart-limit" | "restart-failed";
   /** `next` records what the capture did once the app restarted: `setup-rerun` or `setup-incomplete` after a setup step. */
   const recoverController = (where: string, error: unknown, next?: "setup-rerun" | "setup-incomplete"): boolean => {
     capture.signal?.throwIfAborted();
     const reported = serializeCiError(toCiError(error), { secrets });
-    const record = (failure?: RestartFailure, restartError?: unknown) => {
+    const record = (failure?: RestartFailure | RecoveryBudget, restartError?: unknown) => {
       const diagnostics = join(store.root, "capture-diagnostics");
       mkdirSync(diagnostics, { recursive: true, mode: 0o700 });
       appendFileSync(join(diagnostics, "controller-recoveries.jsonl"), `${JSON.stringify({ where, code: reported.code, message: reported.message,
@@ -1137,9 +1139,16 @@ export async function capturePlannedRoutes(options: {
       say(`stopping route capture after ${where}: the device controller could not recover (${failure})`);
       return false;
     };
+    // The next appearance has a fresh budget and relaunches the app before capturing its routes.
+    const stopForBudget = (budget: RecoveryBudget) => {
+      record(budget);
+      recoveryBudgetExhausted = true;
+      say(`stopping this appearance after ${where}: the capture budget ran out before Explore could restart the app (${budget})`);
+      return false;
+    };
+    if (deadline - clock() < 60_000) return stopForBudget("time-budget");
+    if (actions >= capture.maxActions) return stopForBudget("action-budget");
     if (recoveries >= 3) return stop("restart-limit");
-    if (deadline - clock() < 60_000) return stop("time-budget");
-    if (actions >= capture.maxActions) return stop("action-budget");
     const verifyDestination = readRecovery.needsVerification;
     recoveries += 1;
     say(`${appLeft(error) ? "the app was no longer in front" : "the device controller stopped answering"} on ${where} (${reported.code}); restarting the app before going on`);
@@ -1222,7 +1231,7 @@ export async function capturePlannedRoutes(options: {
     // failed on their own. Once the controller answers again, setup runs again from the start, once.
     if (controllerWedged(error) || appLeft(error)) {
       if (!recoverController("a setup step", error, setupRerunAfterRecovery ? "setup-incomplete" : "setup-rerun")) {
-        setupControllerError = serializeCiError(toCiError(error, { code: "SETUP_FAILED", stage: "setup" }), { secrets });
+        if (controllerStop) setupControllerError = serializeCiError(toCiError(error, { code: "SETUP_FAILED", stage: "setup" }), { secrets });
         break;
       }
       const reported = serializeCiError(toCiError(error), { secrets });
@@ -1329,7 +1338,7 @@ export async function capturePlannedRoutes(options: {
         attempts: 0, landing: "unverified", error: setupControllerError ?? controllerStop };
       continue;
     }
-    if ((!attempted.has(route.id) && attempted.size >= capture.maxScreens) || actions >= capture.maxActions || clock() >= deadline) {
+    if (recoveryBudgetExhausted || (!attempted.has(route.id) && attempted.size >= capture.maxScreens) || actions >= capture.maxActions || clock() >= deadline) {
       outcomes[route.id] = { status: "budget-exhausted", attempts: 0, landing: "unverified", reason: "The screen, action, or time budget was exhausted." };
       reportOutcome(route, "by app link");
       continue;
@@ -1369,6 +1378,8 @@ export async function capturePlannedRoutes(options: {
         if (controllerWedged(error) && (readRecovery.terminalFailure !== undefined || attempt === 2 || !failure.error?.retryable)) {
           if (recoverController(route.route, error)) {
             outcomes[route.id] = { ...failure, reason: "The device controller stopped answering on this screen; Explore restarted the app and went on with the next route." };
+          } else if (recoveryBudgetExhausted) {
+            outcomes[route.id] = { ...failure, reason: "The device controller stopped answering on this screen and the capture budget ran out before Explore could restart the app." };
           } else {
             outcomes[route.id] = { ...failure, reason: "The device controller stopped answering on this screen and Explore could not recover it." };
           }

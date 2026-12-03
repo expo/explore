@@ -1245,14 +1245,34 @@ test('failed recovery during setup keeps earlier verified screens and leaves lat
   assert.match(result.outcomes[f.ids['zz-healthy']].reason, /did not attempt/);
 });
 
-test('when the capture deadline cannot cover a restart, the controller is left alone', async t => {
-  const f = await fixture(t, { routes: ['home', 'stall', 'zz-healthy'].map(id => route(id)), stallAfterAlertAt: ['/stall'], stableLabels: true });
-  const result = await runCiMap({ ...f.options, maxDurationMinutes: 3 });
-  assert.equal(result.outcomes[f.ids.home].status, 'captured');
-  assert.equal(result.outcomes[f.ids['zz-healthy']].attempts, 0);
-  const recovery = JSON.parse((await readFile(join(f.options.outputDirectory, 'capture-diagnostics/controller-recoveries.jsonl'), 'utf8')).trim());
-  assert.equal(recovery.failure, 'time-budget');
-  assert.ok(!f.requests.some(request => request.args.includes('--relaunch')));
+test('when the time or action budget cannot cover a restart, only that appearance ends', async t => {
+  for (const [failure, budget] of [['time-budget', { maxDurationMinutes: 3 }], ['action-budget', { maxActions: 2 }]]) {
+    await t.test(failure, async t => {
+      const f = await fixture(t, { routes: ['home', 'stall', 'zz-healthy'].map(id => route(id)),
+        userInterfaceStyle: 'automatic', stallAfterAlertAt: ['/stall'], stableLabels: true });
+      const lines = [];
+      const result = await runCiMap({ ...f.options, ...budget, progress: line => lines.push(line) });
+      assert.equal(result.runStatus, 'partial');
+      assert.equal(result.outcomes[f.ids.home].status, 'captured');
+      assert.equal(result.outcomes[f.ids.stall].error.code, 'CONTROLLER_READ_BUSY');
+      assert.match(result.outcomes[f.ids.stall].reason, /budget ran out before Explore could restart the app/);
+      assert.deepEqual(result.outcomes[f.ids['zz-healthy']], { status: 'budget-exhausted', attempts: 0,
+        landing: 'unverified', reason: 'The screen, action, or time budget was exhausted.' });
+      const bundle = JSON.parse(await readFile(join(f.options.outputDirectory, 'bundle.json'), 'utf8'));
+      assert.ok(bundle.images[`${f.ids.home}@dark`], 'the dark appearance exported its home screenshot');
+      assert.equal(bundle.sessionFailures, undefined);
+      const recoveries = (await readFile(join(f.options.outputDirectory, 'capture-diagnostics', 'controller-recoveries.jsonl'), 'utf8'))
+        .trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(recoveries.map(entry => [entry.failure, entry.recovered]), [[failure, false], [failure, false]]);
+      const relaunches = f.requests.filter(request => request.args.includes('--relaunch'));
+      assert.equal(relaunches.length, 1, 'only the dark appearance relaunches the app');
+      const darkAppearance = f.requests.findIndex(request => request.args[0] === 'settings' && request.args[2] === 'dark');
+      assert.ok(darkAppearance >= 0 && f.requests.indexOf(relaunches[0]) > darkAppearance);
+      assert.ok(!f.requests.some(request => request.args[0] === 'open' && request.args[2] === 'sample://zz-healthy'));
+      assert.ok(lines.some(line => line.includes(`capture budget ran out before Explore could restart the app (${failure})`)));
+      assert.ok(!lines.some(line => /controller could not recover/.test(line)));
+    });
+  }
 });
 
 test('when the capture action budget is exhausted, recovery does not terminate the local app', async t => {
@@ -1260,6 +1280,7 @@ test('when the capture action budget is exhausted, recovery does not terminate t
     stallAfterAlertAt: ['/stall'], stableLabels: true });
   const result = await runCiMap({ ...f.options, maxActions: 2 });
   assert.equal(result.outcomes[f.ids.home].status, 'captured');
+  assert.equal(result.outcomes[f.ids['zz-healthy']].status, 'budget-exhausted');
   assert.equal(result.outcomes[f.ids['zz-healthy']].attempts, 0);
   assert.ok(!f.requests.some(request => request.command === 'xcrun' && request.args[1] === 'terminate'));
   const recovery = JSON.parse((await readFile(join(f.options.outputDirectory, 'capture-diagnostics/controller-recoveries.jsonl'), 'utf8')).trim());
