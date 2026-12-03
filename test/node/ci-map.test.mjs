@@ -1163,20 +1163,25 @@ test('a controller that wedges on one screen costs that route only: the app rest
 test('when controller recovery runs out, earlier captures survive and later routes are reported as unattempted', async t => {
   const stalled = ['stall-1', 'stall-2', 'stall-3', 'stall-4'];
   const f = await fixture(t, { routes: ['home', ...stalled, 'zz-healthy', 'zz-other'].map(id => route(id)),
-    stallAfterAlertAt: stalled.map(id => `/${id}`), stableLabels: true });
+    userInterfaceStyle: 'automatic', stallAfterAlertAt: stalled.map(id => `/${id}`), stableLabels: true });
   const lines = [];
-  const result = await runCiMap({ ...f.options, progress: line => lines.push(line) });
+  // Home, four stalled route opens and three relaunches spend all eight actions on the fourth stall.
+  const result = await runCiMap({ ...f.options, maxActions: 8, progress: line => lines.push(line) });
   assert.equal(result.runStatus, 'partial');
   assert.equal(result.outcomes[f.ids.home].status, 'captured');
   const recoveries = (await readFile(join(f.options.outputDirectory, 'capture-diagnostics', 'controller-recoveries.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(recoveries.slice(0, 4).map(entry => [entry.where, entry.code, entry.recovered]),
+  assert.equal(recoveries[3]?.failure, 'restart-limit', 'the restart limit takes precedence over the spent action budget');
+  assert.deepEqual(recoveries.map(entry => [entry.where, entry.code, entry.recovered]),
     stalled.map((id, index) => [`/${id}`, 'CONTROLLER_READ_BUSY', index < 3]));
   assert.equal(result.outcomes[f.ids['zz-healthy']].attempts, 0, 'the first healthy route after the stall was never attempted');
   assert.equal(result.outcomes[f.ids['zz-other']].attempts, 0);
   assert.equal(result.outcomes[f.ids['zz-healthy']].error.code, 'CAPTURE_CONTROLLER_RECOVERY_FAILED');
   assert.match(result.outcomes[f.ids['stall-4']].reason, /could not recover/);
-  assert.equal(recoveries.length, 4);
-  assert.equal(recoveries[3].failure, 'restart-limit');
+  const bundle = JSON.parse(await readFile(join(f.options.outputDirectory, 'bundle.json'), 'utf8'));
+  assert.deepEqual(Object.keys(bundle.images), [f.ids.home]);
+  assert.deepEqual(bundle.sessionFailures.map(failure => [failure.scheme, failure.error.code]), [['dark', 'CAPTURE_CONTROLLER_RECOVERY_FAILED']]);
+  assert.equal(bundle.outcomes[`${f.ids.home}@dark`].attempts, 0);
+  assert.deepEqual(f.requests.filter(request => request.args[0] === 'settings').map(request => request.args.slice(1, 3)), [['appearance', 'light']]);
   const map = JSON.parse(await readFile(join(f.options.outputDirectory, 'screen-map.json'), 'utf8'));
   assert.match(map.run.stopReason, /device controller could not recover/);
   const firstStall = f.requests.findIndex(request => request.args[0] === 'open' && request.args[2] === 'sample://stall-1');

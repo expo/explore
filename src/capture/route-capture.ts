@@ -1146,9 +1146,9 @@ export async function capturePlannedRoutes(options: {
       say(`stopping this appearance after ${where}: the capture budget ran out before Explore could restart the app (${budget})`);
       return false;
     };
+    if (recoveries >= 3) return stop("restart-limit");
     if (deadline - clock() < 60_000) return stopForBudget("time-budget");
     if (actions >= capture.maxActions) return stopForBudget("action-budget");
-    if (recoveries >= 3) return stop("restart-limit");
     const verifyDestination = readRecovery.needsVerification;
     recoveries += 1;
     say(`${appLeft(error) ? "the app was no longer in front" : "the device controller stopped answering"} on ${where} (${reported.code}); restarting the app before going on`);
