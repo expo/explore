@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Overview · Ledger</title>
+  <link rel="stylesheet" href="ledger.css">
+  <script src="ledger.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Overview</h1>
+      <div class="dates">
+        <span id="interval"></span>
+        <div class="period" role="group" aria-label="Reporting period">
+          <button value="7" aria-pressed="false">7 days</button>
+          <button value="30" aria-pressed="true">30 days</button>
+          <button value="90" aria-pressed="false">90 days</button>
+        </div>
+      </div>
+    </header>
+    <div class="reports" aria-live="polite">
+      <section id="balance"></section>
+      <section id="spending"></section>
+    </div>
+    <section>
+      <div class="table-heading">
+        <h2>Recent transactions</h2>
+        <a href="transactions.html">View all <i data-icon="arrow"></i></a>
+      </div>
+      <div id="entries"></div>
+    </section>
+  </main>
+</body>
+</html>

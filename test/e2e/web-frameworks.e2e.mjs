@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Full end-to-end verification of ALL 6 real web framework apps through @expo/explore's complete pipeline:
- *   1. Plain HTML/CSS/JS (zero package.json)
+ * Full end-to-end verification of the web fixtures through @expo/explore's complete pipeline:
+ *   node test/e2e/web-frameworks.e2e.mjs --only ledger,github-issues --keep-sites
+ *   1. Plain HTML/CSS/JS (minimal site, Ledger and GitHub Issues)
  *   2. React + React Router (Vite)
  *   3. Next.js App Router (SSR next build + next start)
  *   4. Next.js Pages Router (SSR next build + next start)
@@ -206,11 +207,17 @@ async function verifyFramework(fixture, browser) {
     let totalAccessibilityFacts = 0;
     for (const report of review.reports) {
       const artifact = JSON.parse(await readFile(join(report.directory, "review.json"), "utf8"));
+      const { width, deviceScaleFactor = 1 } = artifact.review.runtime.viewport;
       const byRouteAndScheme = new Map();
       for (const surface of artifact.review.surfaces) {
         const meta = surface.head ?? surface.base;
         if (!meta) continue;
         const scheme = surface.colorScheme ?? "light";
+        // A full-page capture can silently expand to include horizontal overflow.
+        for (const image of [surface.baseImage, surface.headImage]) {
+          if (image) assert.equal(image.width, width * deviceScaleFactor,
+            `[${fixture.id}/${report.target.id}/${scheme}] ${meta.path} screenshot exceeds the expected viewport width`);
+        }
         if (meta.logicalPath) byRouteAndScheme.set(`${normalizeRouteKey(meta.logicalPath)}::${scheme}`, surface);
         if (meta.path) byRouteAndScheme.set(`${normalizeRouteKey(meta.path)}::${scheme}`, surface);
         totalAccessibilityFacts += surface.review?.facts?.length ?? 0;
@@ -277,6 +284,12 @@ async function verifyFramework(fixture, browser) {
       await page.close();
     }
 
+    if (process.argv.includes("--keep-sites")) {
+      const output = await mkdtemp(join(tmpdir(), `explore-viewer-${fixture.id}-`));
+      await cp(siteDir, output, { recursive: true });
+      console.log(`Viewer [${fixture.id}] ${output}`);
+    }
+
     const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
     console.log(
       `PASS [${fixture.id}] (${fixture.name}) — 3 viewports × light/dark, ${totalVerifiedSurfaces} verified surface entries, ${totalVisualDiffRegions} diff regions, ${totalAccessibilityFacts} accessibility facts, static Viewer OK (${seconds}s)`,
@@ -302,4 +315,4 @@ try {
   await browser.close();
 }
 
-console.log(`\nALL ${results.length}/${selected.length} REAL FRAMEWORK E2E SUITES PASSED!`);
+console.log(`\nALL ${results.length}/${selected.length} WEB FIXTURE E2E SUITES PASSED!`);

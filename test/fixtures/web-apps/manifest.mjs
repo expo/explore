@@ -34,8 +34,33 @@ export const WEB_APPS_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 const fixtureDir = (id, part) => path.join(WEB_APPS_ROOT, id, part);
 
+/** A dashboard revision paired with a stable secondary page for false-positive checks. */
+function dashboard(id, name, heading, secondary, secondaryHeading) {
+  return {
+    id, name,
+    provider: "static-html",
+    baseDir: fixtureDir(id, "base"),
+    headOverlayDir: fixtureDir(id, "head-overlay"),
+    hasPackageJson: false,
+    serve: { kind: "static", outDir: ".", spaFallback: false },
+    config: {
+      app: { name, platform: "web" },
+      navigation: { provider: "static-html" },
+      web: { framework: "static-html", staticDir: "." },
+    },
+    expectedRoutes: [
+      { route: "/index.html", url: "/index.html", heading },
+      { route: secondary, url: secondary, heading: secondaryHeading },
+    ],
+    expectedChangedRoutes: ["/index.html"],
+    expectedUnchangedRoutes: [secondary],
+  };
+}
+
 /** @type {WebFixture[]} */
 export const WEB_FIXTURES = [
+  dashboard("ledger", "Ledger", "Overview", "/transactions.html", "Transactions"),
+  dashboard("github-issues", "GitHub Issues", "All issues", "/assigned.html", "Assigned to me"),
   {
     id: "static-html",
     name: "Plain HTML, CSS, and JavaScript",
