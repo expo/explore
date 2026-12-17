@@ -540,6 +540,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
               timezoneId: "UTC",
               ...(browserName !== "firefox" ? { isMobile: target.viewport.isMobile ?? false } : {}),
             });
+            await context.addInitScript("if (typeof globalThis.__name !== 'function') { globalThis.__name = function(fn) { return fn; }; }");
             const page = await context.newPage();
 
             if (applicableSetup.length > 0) {

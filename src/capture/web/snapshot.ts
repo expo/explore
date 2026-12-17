@@ -65,6 +65,8 @@ export async function collectWebSnapshot(
   viewport: ViewportSpec,
 ): Promise<WebAccessibilitySnapshot> {
   const maxDomNodes = Math.max(0, MAX_SNAPSHOT_NODES - 1);
+  // esbuild/tsx `keepNames` emits `__name(fn, "...")` inside transpiled `page.evaluate` callbacks.
+  await page.evaluate("if (typeof globalThis.__name !== 'function') globalThis.__name = function(fn) { return fn; };");
 
   const rawNodes = await page.evaluate((limit: number): ExtractedDomNode[] => {
     const win = globalThis as unknown as {

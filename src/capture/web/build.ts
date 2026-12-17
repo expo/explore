@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
-import { access, readdir, readFile, realpath, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { access, cp, lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import type { WebConfig } from "../../config/explore-config.js";
 import { CiError, environmentSecrets, redactSecrets } from "../../shared/ci-errors.js";
 import { baseEnvironment } from "../common.js";
@@ -429,6 +429,53 @@ async function resolveStaticRoot(projectDir: string, detected: DetectedWebApp, e
   });
 }
 
+function cloneDirectoryFast(source: string, destination: string): boolean {
+  const args = process.platform === "darwin" ? ["-cR", source, destination]
+    : process.platform === "linux" ? ["-al", source, destination]
+    : undefined;
+  if (!args) return false;
+  const result = spawnSync("cp", args, { stdio: "ignore", timeout: 60_000 });
+  return result.status === 0;
+}
+
+async function nearestNodeModules(startDir: string): Promise<string | undefined> {
+  let current = startDir;
+  for (;;) {
+    const candidate = join(current, "node_modules");
+    if (await fileExists(candidate)) return await realpath(candidate);
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+/**
+ * Copy the project into an isolated build directory inside `workDir` (excluding `.git`) so build tools
+ * such as Next.js (`next-env.d.ts`, `.next/`), Vite (`dist/`), and Expo Web (`.expo/`, `dist/`) never
+ * mutate the reviewed Git checkout. Uses instant APFS clones (macOS) or hardlinks (Linux) for `node_modules`.
+ */
+async function stageProjectForBuild(projectDir: string, workDir: string): Promise<string> {
+  const buildDir = resolve(workDir, "app");
+  await mkdir(buildDir, { recursive: true });
+  const entries = await readdir(projectDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === ".git" || entry.name === "node_modules") continue;
+    const src = join(projectDir, entry.name);
+    const dest = join(buildDir, entry.name);
+    const info = await lstat(src);
+    if (info.isSymbolicLink()) continue;
+    await cp(src, dest, { recursive: true });
+  }
+  const nodeModules = await nearestNodeModules(projectDir);
+  if (nodeModules) {
+    const destModules = join(buildDir, "node_modules");
+    if (!cloneDirectoryFast(nodeModules, destModules)) {
+      await cp(nodeModules, destModules, { recursive: true });
+    }
+  }
+  return buildDir;
+}
+
 /**
  * Build (if needed) and start the web application ONCE on 127.0.0.1 loopback.
  * Caller must invoke `prepared.dispose()` when capture completes or fails.
@@ -444,29 +491,20 @@ export async function prepareWebApp(options: {
   const secrets = environmentSecrets(options.environment);
   const env = webAppEnvironment(options.environment, options.web?.env);
 
-  let buildCommand = detected.buildCommand;
-  let expoOutputDir: string | undefined;
-
-  // Keep auto-detected Expo Web exports inside workDir so the git checkout remains untouched.
-  if (
-    detected.framework === "expo-web"
-    && options.web?.build === undefined
-    && options.web?.staticDir === undefined
-    && buildCommand
-    && /--output-dir\s+dist\b/.test(buildCommand)
-  ) {
-    expoOutputDir = resolve(options.workDir, "expo-web-dist");
-    buildCommand = buildCommand.replace(/--output-dir\s+dist\b/, `--output-dir ${JSON.stringify(expoOutputDir)}`);
-  }
+  const buildCommand = detected.buildCommand;
+  // Stage in workDir whenever a build or start command runs so the Git checkout stays 100% clean.
+  const runDir = (buildCommand || detected.startCommand)
+    ? await stageProjectForBuild(projectDir, options.workDir)
+    : projectDir;
 
   if (buildCommand) {
-    await runBuildCommand({ command: buildCommand, cwd: projectDir, env, secrets });
+    await runBuildCommand({ command: buildCommand, cwd: runDir, env, secrets });
   }
 
   if (detected.startCommand) {
     const server = await startCommandWebServer({
       command: detected.startCommand,
-      cwd: projectDir,
+      cwd: runDir,
       env,
       ...(options.web?.readyPath !== undefined ? { readyPath: options.web.readyPath } : {}),
       secrets,
@@ -479,7 +517,7 @@ export async function prepareWebApp(options: {
     };
   }
 
-  const staticRoot = expoOutputDir ?? (await resolveStaticRoot(projectDir, detected, options.web?.staticDir));
+  const staticRoot = await resolveStaticRoot(runDir, detected, options.web?.staticDir);
   const server = await startStaticWebServer({
     root: staticRoot,
     spaFallback: detected.spaFallback,

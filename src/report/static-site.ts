@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { TOOL_ROOT } from "../shared/package-paths.js";
 import type { Platform, RunTarget } from "../types.js";
 import { loadReport } from "./agent-api.js";
 import { zipReportDirectory } from "./preview-deploy.js";
@@ -187,13 +188,23 @@ export function staticSiteTargetUrl(baseUrl: string, targetId?: string): string 
 export async function bundleStaticSite(options: BundleStaticSiteOptions): Promise<BundledStaticSite> {
   if (!options.reports.length) throw new Error("There is no report to bundle into a static site");
 
-  const viewerRoot = resolve(options.viewerRoot ?? fileURLToPath(new URL("../viewer/", import.meta.url)));
-  let realViewerRoot: string;
-  try {
-    realViewerRoot = await realpath(viewerRoot);
-    const indexStat = await stat(join(realViewerRoot, "index.html"));
-    if (!indexStat.isFile()) throw new Error();
-  } catch {
+  const viewerCandidates = options.viewerRoot
+    ? [resolve(options.viewerRoot)]
+    : [resolve(fileURLToPath(new URL("../viewer/", import.meta.url))), resolve(TOOL_ROOT, "dist", "viewer")];
+  let viewerRoot = viewerCandidates[0]!;
+  let realViewerRoot: string | undefined;
+  for (const candidate of viewerCandidates) {
+    try {
+      const resolved = await realpath(candidate);
+      const indexStat = await stat(join(resolved, "index.html"));
+      if (indexStat.isFile()) {
+        viewerRoot = candidate;
+        realViewerRoot = resolved;
+        break;
+      }
+    } catch { /* Try next candidate. */ }
+  }
+  if (!realViewerRoot) {
     throw new Error(`Built Viewer not found at ${viewerRoot} (missing index.html). Run npm run build:viewer first.`);
   }
 

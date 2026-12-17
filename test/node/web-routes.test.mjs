@@ -388,7 +388,7 @@ test("Static HTML works with zero package.json, tracks HTML/CSS/JS dependencies,
   assert.equal(homePlan.surfaces.find((s) => s.headSurface.logicalPath === "/docs/index.html").headCapture, false);
 
   // Deterministic plan check across reversed inputs.
-  const deterministic = verifyDeterministicPlan({
+  verifyDeterministicPlan({
     baseSha: BASE_SHA,
     headSha: HEAD_SHA,
     baseFiles,

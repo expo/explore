@@ -1001,6 +1001,7 @@ const ViewerApp = memo(function ViewerApp({ reportKey }: { reportKey: number }) 
       canvasViewTransitionRef.current = undefined;
       delete document.documentElement.dataset.canvasTransitionDirection;
     };
+    void transition.ready.catch(() => {});
     void transition.finished.then(clearTransition, clearTransition);
   }, [applyCanvasPanelDefaults, commitCanvasSelection]);
 

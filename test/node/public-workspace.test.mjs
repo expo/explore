@@ -850,7 +850,7 @@ test("a target's review carries its target and the run's targets into the map; a
   assert.equal(old.target, undefined);
   assert.equal(old.targets, undefined);
   const odd = fixture();
-  odd.runtime = { ...odd.runtime, target: { id: "Not An Id", platform: "ios", label: "x" }, targets: [targets[0], { id: "x", platform: "web" }] };
+  odd.runtime = { ...odd.runtime, target: { id: "Not An Id", platform: "ios", label: "x" }, targets: [targets[0], { id: "x", platform: "tvos" }] };
   const oddRun = workspaceSides(publicReviewToWorkspace(odd)).current.map.run;
   assert.equal(oddRun.target, undefined, "a malformed target is dropped, and the report reads as its platform's");
   assert.equal(oddRun.targets, undefined);
