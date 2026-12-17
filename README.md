@@ -1,6 +1,6 @@
 # Expo Explore
 
-Explore maps your app: a screenshot of every screen, connected by the taps between them. On each pull request it captures the screens the PR changes, before and after, on Expo Simulators, and posts a visual review. On your Mac it can also run on a local simulator.
+Explore maps your app with screenshots connected by the taps and links between them. On each pull request it captures the screens the PR changes, before and after, and posts a visual review. It runs [web apps](#review-a-web-app) in Playwright Chromium and [iOS and Android apps](#review-a-mobile-app) on Expo Simulators or a local simulator on your Mac.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-hero-dark.svg">
@@ -8,6 +8,13 @@ Explore maps your app: a screenshot of every screen, connected by the taps betwe
 </picture>
 
 **See a real report:** [euxy](https://explore-example--euxy.expo.app/p/rfcoic27ccgnrmzgijubxkmuzmptcrva?platform=ios), a MIDI sequencer, reviewed by Explore. It is redeployed with the current Viewer on every merge to main.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-web-dark.svg">
+  <img alt="Explore Map showing ten connected pages in a Mistral website demo. The viewport picker switches the same routes from mobile to tablet to desktop." src="docs/screenshots/readme-web-light.svg">
+</picture>
+
+**[Web reviews](#review-a-web-app)** use Playwright to capture each route in Chromium. Switch viewports in the Map to see how the same pages fit a phone, tablet or desktop. This local demo uses captures from [Mistral](https://mistral.ai/).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-compare-dark.svg">
@@ -57,7 +64,7 @@ which look like regressions. For each regression, name the source file to fix.
 </details>
 
 <details>
-<summary><strong>Requirements</strong></summary>
+<summary><strong>Requirements for iOS and Android</strong></summary>
 
 - To review a change: Expo SDK 57 or newer, with Expo Router (57 or newer) or React Navigation (6 or newer), and an Expo account, since Explore builds the app on Expo Services. An Expo Build profile per platform: `ios.simulator: true` for iOS, `android.buildType: apk` (not a development build) for Android. Its Expo Services environment cannot have secret-visibility or file variables.
 - To explore a build: a simulator build of any app, and a Claude Code or Codex login (or an API key). On a local simulator it needs no Expo account.
@@ -67,6 +74,43 @@ which look like regressions. For each regression, name the source file to fix.
 </details>
 
 ## Quick start
+
+### Review a web app
+
+Explore builds and serves each revision locally, captures full pages in headless Chromium and opens the report in your browser. Switch between mobile (390×844), tablet (768×1024) and desktop (1440×900) to compare the same page in light and dark mode. These are browser viewports. You need Git and Node.js 24.12+ but no Expo account, Expo Build, simulator or model login.
+
+For a local preview, start in this Explore checkout. Install the Chromium version that matches Explore's Playwright dependency, then switch to your app's Git repository.
+
+```sh
+npm ci
+npm run build
+node node_modules/playwright-core/cli.js install chromium
+EXPLORE="$PWD/dist/cli.js"
+
+cd /path/to/your/web-app
+node "$EXPLORE" setup --platform web --no-workflows --non-interactive
+# Edit a page, then compare your working tree with the last commit.
+node "$EXPLORE" capture --platform web --base HEAD --uncommitted
+```
+
+To compare the last two commits across all routes, run `node "$EXPLORE" capture --platform web --base HEAD~1 --head HEAD --committed --scope all`. Only review revisions you trust. Explore runs their build commands on your machine.
+
+Setup writes `.expo-explore/config.yaml`. Explore finds routes in plain HTML (no `package.json` needed), Next.js (App Router or Pages Router), React Router with Vite, Expo Router on web and React Navigation on web. For another single-page app, set `navigation.provider` to `web-spa` and list paths under `web.routes`. Supply test values for dynamic routes under `parameters`. To replace the default sizes, define one to eight named entries under `web.viewports`, each with a `width` and `height`.
+
+<details>
+<summary><strong>Web pull requests on GitHub Pages</strong></summary>
+
+With a web-only config, `node "$EXPLORE" setup --workflows` writes `.github/workflows/explore-web-review.yml`. The workflow installs the CLI's exact version from npm. **Wait for a release with web support** and regenerate the workflow with that version before enabling CI.
+
+1. Merge the config and workflow into the default branch. Commit the lockfile if your app needs dependencies. Explore reviews open, non-draft PRs from the same repository by authors with write access or listed in `ci.trustedAuthors`.
+2. In **Settings → Pages**, choose **Deploy from a branch**, then `gh-pages` and `/ (root)`. If the branch doesn't exist yet, let the first review push it, select it and rerun the workflow.
+3. Allow the publish job's `GITHUB_TOKEN` to use `contents: write`, `pages: write`, `pull-requests: write` and `actions: read`. The capture job has read-only permissions. The publish job pushes the static Viewer to `explore/pr-<number>/`, requests a Pages build and updates the PR comment once GitHub confirms the deployment.
+
+Pages can make screenshots and report data public. Closing a PR leaves the site in place. To share only the 30-day Actions artifact, set `report.preview.hosting` to `static` on the default branch.
+
+</details>
+
+### Review a mobile app
 
 Paste this into Claude Code or Codex from your app's directory. It reviews a change to your app, before and after, or, if you point it to a build, maps every screen of that build:
 
@@ -244,7 +288,7 @@ One card per screen the run reached, laid out by how many taps it took, with the
 
 ## Set up CI
 
-Explore runs in your repository's GitHub Actions in two ways, both from the same setup: a review on every pull request, and a comparison of any two commits, such as a release against the last one.
+For [web apps](#review-a-web-app), use the GitHub Pages workflow above. For iOS and Android, Explore runs in your repository's GitHub Actions in two ways, both from the same setup: a review on every pull request, and a comparison of any two commits, such as a release against the last one.
 
 ### Review on every PR
 

@@ -88,7 +88,14 @@ test("CI and capture templates use Node 24 without skipping browser coverage or 
   const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
   const artifactSuites = manifest.scripts["test:viewer:artifacts"].match(/test\/browser\/([a-z-]+)\.browser\.mjs/g).map(file => file.slice("test/browser/".length, -".browser.mjs".length));
   assert.deepEqual(ci.jobs["viewer-artifacts"].strategy.matrix.suite, artifactSuites);
-  assert.ok(ci.jobs.unit.steps.some(step => step.uses === "./.github/actions/playwright"));
+  // Unit shards provision headless Chromium only in the two suites that launch it.
+  const browserSetup = await readFile(new URL("../helpers/web-test-browser.mjs", import.meta.url), "utf8");
+  assert.match(browserSetup, /process\.env\.GITHUB_ACTIONS === "true"/);
+  assert.match(browserSetup, /"install", "--only-shell", "chromium"/);
+  for (const suite of ["web-capture", "web-pipeline"]) {
+    const source = await readFile(new URL(`./${suite}.test.mjs`, import.meta.url), "utf8");
+    assert.match(source, /^import "\.\.\/helpers\/web-test-browser\.mjs";/m, suite);
+  }
   assert.deepEqual(ci.jobs.unit.strategy.matrix.shard, [1, 2, 3]);
   assert.equal(ci.jobs.unit.steps.at(-1).run, "node --test --test-shard=${{ matrix.shard }}/3 test/node/*.test.mjs");
   assert.ok(playwright.runs.steps.some(step => step.run === "npx playwright install --with-deps chromium"));

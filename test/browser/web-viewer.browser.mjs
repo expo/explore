@@ -194,11 +194,29 @@ test("the target switch moves between Desktop, Tablet and Mobile in place and up
   assert.deepEqual(errors, []);
 });
 
-test("switching web targets refits the map inside the phone's visible area", { timeout: 90_000 }, async t => {
+test("switching web targets refits the phone map and keeps the native card header at fit and 100%", { timeout: 90_000 }, async t => {
   const viewport = { width: 390, height: 844 };
   const { page, errors } = await openSite(t, { viewport, search: "?target=web-mobile" });
   const chip = page.locator(".collapsed-target");
   const cards = page.locator(".map-canvas .react-flow__node-screen");
+  const modified = cards.locator(".screen-node.diff-modified");
+  const checkHeader = async () => {
+    // The native Map centres the route above the chip, which straddles the screenshot's top edge.
+    const { route, badge, image } = await modified.evaluate(node => {
+      const text = document.createRange();
+      text.selectNodeContents(node.querySelector(".screen-node-title"));
+      return {
+        route: text.getBoundingClientRect().toJSON(),
+        badge: node.querySelector(".diff-label").getBoundingClientRect().toJSON(),
+        image: node.querySelector("img").getBoundingClientRect().toJSON(),
+      };
+    });
+    const center = box => box.left + box.width / 2;
+    assert.ok(Math.abs(center(route) - center(image)) < 1, "route centred over screenshot");
+    assert.ok(Math.abs(center(badge) - center(image)) < 1, "Modified centred over screenshot");
+    assert.ok(Math.abs(badge.top + badge.height / 2 - image.top) < 1, "Modified straddles screenshot border");
+    assert.ok(route.bottom < badge.top, "route clears Modified");
+  };
   const checkFit = async width => {
     // Wait for both the destination images and the end of the layout transition before measuring.
     await expect.poll(() => cards.locator('img[data-screenshot-state="ready"]').evaluateAll(images => images.map(image => image.naturalWidth)))
@@ -212,9 +230,13 @@ test("switching web targets refits the map inside the phone's visible area", { t
       assert.ok(box.left >= 0 && box.right <= viewport.width, `horizontal bounds ${box.left}–${box.right}`);
       assert.ok(box.top >= header.y + header.height && box.bottom <= tabs.y, `vertical bounds ${box.top}–${box.bottom}`);
     }
+    await checkHeader();
+    await page.keyboard.press("Shift+Digit0");
+    await expect.poll(() => modified.evaluate(node => node.getBoundingClientRect().width / node.offsetWidth)).toBeCloseTo(1, 4);
+    await checkHeader();
   };
   await checkFit(390);
-  for (const [label, width] of [["Desktop", 1440], ["Mobile", 390]]) {
+  for (const [label, width] of [["Desktop", 1440], ["Mobile", 390], ["Tablet", 768]]) {
     await chip.click();
     await page.getByRole("menuitemradio", { name: new RegExp(label) }).click();
     await expect(chip).toContainText(label);
