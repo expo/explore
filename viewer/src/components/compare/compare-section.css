@@ -345,6 +345,10 @@
   height: 100%;
   object-fit: contain;
 }
+:root[data-report-platform="web"] .compare-stage :is(.compare-frame, .compare-flip-layer, .visual-swipe) > img {
+  object-fit: contain;
+  object-position: top center;
+}
 .compare-flip-frame { cursor: pointer; }
 /* Flip's two sides fill the frame, one over the other; the frame takes its size from its aspect ratio, not from them.
    The side off screen is hidden, spinner and all, and a flip shows it at once. */

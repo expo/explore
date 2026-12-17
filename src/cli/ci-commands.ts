@@ -20,7 +20,7 @@ import { WEB_WORKFLOW_FILES, installCiFiles } from "../ci/workflow-install.js";
 import { readRouteEntry } from "../ci/route-entry.js";
 import { buildVerifiedPlan } from "../ci/verified-plan.js";
 import { formatCaptureCheck, formatDoctorReport, referencedSecretNames, runCaptureCheck, runDoctor } from "../ci/doctor.js";
-import { readExploreConfig, readExploreInstructions, resolveTargetConfig, configTargets, posedTargets, hostedRepackPeers, isTargetId, withRunOverrides, warnIgnoredExpiry, configPlatforms as listPlatforms, EXPLORE_PLATFORMS, DEFAULT_EXPLORE_CONFIG_PATH, type ExploreConfig, type ExplorePlatform } from "../config/explore-config.js";
+import { readExploreConfig, readExploreInstructions, resolveTargetConfig, configTargets, configuredWebViewports, posedTargets, hostedRepackPeers, isTargetId, withRunOverrides, warnIgnoredExpiry, configPlatforms as listPlatforms, EXPLORE_PLATFORMS, DEFAULT_EXPLORE_CONFIG_PATH, type ExploreConfig, type ExplorePlatform } from "../config/explore-config.js";
 import { argumentError, output, required, has, flag, flags, nonNegativeInteger, oneOf, positiveInteger } from "./args.js";
 import { help } from "./help.js";
 import { CiError } from "../shared/ci-errors.js";
@@ -343,7 +343,9 @@ export async function configPlatforms(): Promise<void> {
 export async function configTargetList(): Promise<void> {
   const config = await readExploreConfig(flag("project") ?? process.cwd(), flag("config") ?? DEFAULT_EXPLORE_CONFIG_PATH);
   const targets = configTargets(config);
-  output({ ok: true, targets, maxParallel: maxParallelTargets(config.capture.maxSessions, targets.length) });
+  const webBrowsers = [...new Set(configuredWebViewports(config).map(target => target.browser))];
+  output({ ok: true, targets, ...(webBrowsers.length ? { webBrowsers } : {}),
+    maxParallel: maxParallelTargets(config.capture.maxSessions, targets.length) });
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -424,11 +426,15 @@ export async function captureReview(): Promise<void> {
   // A release comparison's workflow may still pass --expires-in; ci:deploy says once that report.preview.expiresAfter is ignored.
   if (has("expires-in")) warnIgnoredExpiry("--expires-in");
   const overrides = { scope: flag("scope"), expiresIn: flag("expires-in"), controller: flag("controller"), simulator: flag("simulator"), repack: flag("repack") };
-  const config = withRunOverrides(resolveTargetConfig(rawConfig, selection), overrides);
+  // The web workflow captures every named viewport in one job. A specific --target still selects just one.
+  const webTargets = selection.platform === "web" && !selection.target ? configuredWebViewports(rawConfig) : undefined;
+  const primary = webTargets?.length ? configTargets(rawConfig).find(target => target.platform === "web") : undefined;
+  const config = withRunOverrides(resolveTargetConfig(rawConfig, primary ? { target: primary.id } : selection), overrides);
   if (has("pull-request") === has("compare")) argumentError("Pass --pull-request FILE for a pull request, or --compare FILE for any two commits.", has("compare") ? "compare" : "pull-request");
   // A matrix job names its target; its artifacts, report and comment section carry the target's id.
   const named = selection.target !== undefined || selection.platform !== undefined;
   const common = { ...(named ? { target: config.target!.id } : {}), ...(selection.platform ? { platform: selection.platform } : {}),
+    ...(webTargets ? { webTargets } : {}),
     platforms: listPlatforms(rawConfig), targets: configTargets(rawConfig), posedTargets: posedTargets(rawConfig), repackPeers: hostedRepackPeers(rawConfig, config, overrides),
     baseProject: required("base-project"), headProject,
     output: required("output"), config, configPath, progress: stderrProgress(), signal: ciInterrupt(),

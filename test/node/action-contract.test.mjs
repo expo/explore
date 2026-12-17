@@ -63,7 +63,10 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.equal(webReview.jobs.publish.permissions["pull-requests"], "write");
   assert.equal(webReview.jobs.publish.concurrency.group, "explore-web-pages-publish");
   assert.equal(webReview.jobs.publish.concurrency["cancel-in-progress"], false);
-  assert.match(JSON.stringify(webReview.jobs.capture), /playwright-core\/cli\.js/);
+  const browserInstall = webReview.jobs.capture.steps.find(step => step.run?.includes("playwright-core/cli.js"));
+  assert.match(browserInstall.run, /config:targets --project "app-head\/\$APP_PROJECT_DIR"/);
+  assert.ok(browserInstall.run.includes("jq -r '.webBrowsers[]'"));
+  assert.ok(browserInstall.run.includes('install --with-deps "${browsers[@]}"'));
   assert.match(JSON.stringify(webReview.jobs.publish), /ci:bundle-site/);
   const publishStep = webReview.jobs.publish.steps.find(step => step.run?.includes("ci:deploy-pages"));
   assert.ok(publishStep, "publish job must call ci:deploy-pages");

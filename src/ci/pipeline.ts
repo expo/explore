@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { buildVerifiedPlan } from "./verified-plan.js";
 import { runCiMap, type CiMapOptions, type CommandRunner } from "../capture/run.js";
-import { runWebCapture, type WebCaptureSurface } from "../capture/web/execute.js";
+import { runWebCapture, type WebCaptureSurface, type WebCaptureOptions } from "../capture/web/execute.js";
 import type { RepackShare } from "../capture/eas-build.js";
 import { resolveColorSchemes, routeIdOfScreen, type ColorScheme } from "../capture/appearance.js";
 import { baseEnvironment } from "../capture/common.js";
@@ -275,6 +275,7 @@ function recordAgentUsage(output: string, phase: () => AgentUsagePhase): NonNull
   };
 }
 export type PublicCiOptions = {
+  webTargets?: WebCaptureOptions["viewportTargets"];
   /** Replaces the agent-device screenshot comparator (tests exercise comparator failures with it). */
   measure?: Parameters<typeof assessPublicEvidence>[0]["measure"];
   /** Set when the workflow passes --platform; artifact and report names then carry the platform suffix. */
@@ -492,6 +493,7 @@ function planSummary(plan: SourceCapturePlan, baseline = false): string {
 
 /** Shared capture/review orchestration; adapters own run identity and publication. */
 export async function runCiReview(options: {
+  webTargets?: WebCaptureOptions["viewportTargets"];
   projects: { base: string; head: string }; output: string; config: ExploreConfig;
   presentation: ReviewPresentation; runId: string; runAttempt: string;
   platforms?: ExplorePlatform[];
@@ -815,7 +817,7 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
   const now = options.now ?? Date.now;
   const secretValues = environmentSecrets(environment);
   let stage = "plan";
-  const allViewportTargets = webViewportTargets(config);
+  const allViewportTargets = options.webTargets ?? webViewportTargets(config);
   const runTargets: RunTarget[] = allViewportTargets.map(({ id, platform, label }) => ({ id, platform, label }));
   const targetDir = (targetId: string) => join(output, "targets", targetId);
   try {
@@ -848,6 +850,7 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
       const surfaces = webCaptureSurfaces(plan, side);
       const buildId = pr.origin === "local" ? `local-${pr.runId}-${side}` : pr.origin === "compare" ? `compare-${options.runId}-${side}` : `pr-${pr.number}-${side}`;
       const captured = await runWebCapture({
+        viewportTargets: allViewportTargets,
         project: projects[side],
         commit: pr[side].sha,
         config,

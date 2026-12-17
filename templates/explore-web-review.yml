@@ -76,7 +76,7 @@ jobs:
         with: { ref: '${{ needs.resolve.outputs.base }}', path: app-base, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: '${{ needs.resolve.outputs.head }}', path: app-head, fetch-depth: 0, persist-credentials: false }
-      - name: Install Playwright Chromium and CJK fonts
+      - name: Install configured Playwright browsers and CJK fonts
         shell: bash
         timeout-minutes: 10
         run: |
@@ -87,7 +87,10 @@ jobs:
             if [ "$attempt" = 2 ]; then echo '::error title=WEB_FONTS_INSTALL_FAILED::apt-get could not install fonts-noto-cjk; rerun the job.'; exit 1; fi
             echo "::warning title=WEB_FONTS_INSTALL_RETRY::apt-get did not install fonts-noto-cjk on attempt $attempt; trying again."
           done
-          node "$TOOLS/node_modules/playwright-core/cli.js" install --with-deps chromium
+          node "$TOOLS/dist/cli.js" config:targets --project "app-head/$APP_PROJECT_DIR" > "$RUNNER_TEMP/explore-targets.json"
+          mapfile -t browsers < <(jq -r '.webBrowsers[]' "$RUNNER_TEMP/explore-targets.json")
+          (( ${#browsers[@]} > 0 )) || { echo 'No web browsers configured'; exit 1; }
+          node "$TOOLS/node_modules/playwright-core/cli.js" install --with-deps "${browsers[@]}"
       - name: Install app dependencies
         shell: bash
         run: |

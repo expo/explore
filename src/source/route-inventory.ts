@@ -57,13 +57,14 @@ export function discoverRoutes(input: SourceSnapshot | Record<string, string>, o
     const appDir = detectAppDir(files, options.entry);
     const hasFileRoutes = [...files.keys()].some((path) => path.startsWith(`${appDir}/`) && /\.[jt]sx?$/.test(path));
     const hasNextConfig = [...files.keys()].some((path) => /^next\.config\.[cm]?[jt]s$/.test(path));
-    const hasNext = Boolean(deps["next"]) || hasNextConfig;
+    const allowWeb = options.platform !== "ios" && options.platform !== "android";
+    const hasNext = allowWeb && (Boolean(deps["next"]) || hasNextConfig);
     const hasNextApp = hasNext && hasNextAppPages(files, options.entry);
     const hasNextPagesRoutes = hasNext && hasNextPages(files, options.entry);
     const hasReactRouterDep = Boolean(deps["react-router"] || deps["react-router-dom"]);
-    const hasReactRouter = (hasReactRouterDep || options.platform === "web") && hasReactRouterDeclarations(files, options.entry);
+    const hasReactRouter = allowWeb && (hasReactRouterDep || options.platform === "web") && hasReactRouterDeclarations(files, options.entry);
     const hasRegistrations = [...files].some(([path, source]) => /\.[jt]sx?$/.test(path) && /create(?:NativeStack|Stack|BottomTab|MaterialTopTab|Drawer|MaterialBottomTab)Navigator|<[A-Za-z_$][\w$]*\.Screen\b/.test(source));
-    const htmlFiles = findStaticHtmlFiles(files, options.entry);
+    const htmlFiles = allowWeb ? findStaticHtmlFiles(files, options.entry) : [];
     const onlyIndexHtml = htmlFiles.length === 1 && /(?:^|\/)index\.html?$/i.test(htmlFiles[0]!);
 
     if (deps["expo-router"] && hasFileRoutes) provider = "expo-router";
@@ -74,7 +75,7 @@ export function discoverRoutes(input: SourceSnapshot | Record<string, string>, o
     else if (hasFileRoutes) provider = "expo-router";
     else if (onlyIndexHtml && options.routes?.length) provider = "web-spa";
     else if (htmlFiles.length > 0) provider = "static-html";
-    else if (options.routes?.length) provider = "web-spa";
+    else if (allowWeb && options.routes?.length) provider = "web-spa";
     else throw new Error("No supported navigation source found: expected Expo Router, Next.js, React Router, React Navigation, static HTML, or web SPA routes");
   }
 
@@ -87,6 +88,13 @@ export function discoverRoutes(input: SourceSnapshot | Record<string, string>, o
 
   if (provider === "nextjs-app") {
     const discovered = discoverNextAppRoutes(files, options);
+    // In a hybrid project, App Router owns overlapping URLs. Explicit providers/entries stay scoped.
+    if ((!options.provider || options.provider === "auto") && !options.entry && hasNextPages(files)) {
+      const pages = discoverNextPagesRoutes(files, options);
+      const appPaths = new Set(discovered.routes.map(route => route.logicalPath));
+      discovered.routes.push(...pages.routes.filter(route => !appPaths.has(route.logicalPath)));
+      discovered.diagnostics.push(...pages.diagnostics);
+    }
     const routes = validateSourceRoutes(discovered.routes);
     const navigation = extractSourceNavigation(routes, files, { ...options, platform: options.platform ?? "web" });
     return { routes, navigation, diagnostics: [...new Set([...discovered.diagnostics, ...navigation.unresolved])].sort(compare) };

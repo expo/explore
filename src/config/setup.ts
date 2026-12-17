@@ -323,8 +323,9 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
       if (!profiles.includes(profile)) throw new Error(`Choose ${platform === "android" ? "an Android APK" : "a simulator"} profile from eas.json with --profile: ${profiles.join(", ")}.`);
     }
     const inferredProvider = dependencies["expo-router"] ? "expo-router"
-      : dependencies.next ? (await exists(join(project, "app")) || await exists(join(project, "src/app")) ? "nextjs-app" : "nextjs-pages")
-      : (dependencies["react-router"] || dependencies["react-router-dom"]) ? "react-router"
+      // Let each revision discover both Next.js routers during an incremental migration.
+      : platform === "web" && dependencies.next ? "auto"
+      : platform === "web" && (dependencies["react-router"] || dependencies["react-router-dom"]) ? "react-router"
       : dependencies["@react-navigation/native"] ? "react-navigation"
       : platform === "web" && !Object.keys(pkg).length ? "static-html"
       : "auto";

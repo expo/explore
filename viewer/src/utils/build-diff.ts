@@ -52,7 +52,7 @@ export type ScreenDiff = {
   note?: string;
   beforeScreenshot?: string;
   afterScreenshot?: string;
-  /** The compared screenshot's recorded width over its height (After's when it has one), so a frame takes its shape before it loads. */
+  /** The compared screenshot's recorded width over its height (the full canvas for web pairs), so a frame takes its shape before it loads. */
   screenshotAspect?: number;
   /** The CI pixel comparison of the two screenshots, when both captures were verified. */
   visual?: ReviewVisualDiff;
@@ -337,7 +337,13 @@ export function buildDiff(options: {
     const after = screen.after
       ? artifactUrl(screen.after.artifact, screen.after.buildId)
       : undefined;
-    const recorded = recordedAspect(screen.after?.artifact) ?? recordedAspect(screen.before?.artifact);
+    const beforeImage = screen.before?.artifact;
+    const afterImage = screen.after?.artifact;
+    // Web pixel regions use the taller full page's coordinate space, including any removed rows.
+    const recorded = currentMap.run.platform === "web" && beforeImage?.width && beforeImage.width === afterImage?.width
+      && beforeImage.height && afterImage.height
+      ? beforeImage.width / Math.max(beforeImage.height, afterImage.height)
+      : recordedAspect(afterImage) ?? recordedAspect(beforeImage);
     const reviewSurface = reviewSurfaceFor(review, [
       screen.id,
       screen.sourceScreenId,

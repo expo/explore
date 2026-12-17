@@ -288,6 +288,10 @@ test("web CI captures a PR without comment credentials and rejects another PR be
   git(base, ["init", "-b", "main"]);
   await writeFile(join(base, ".expo-explore/config.yaml"), yamlStringify({
     ...webFixture("static-html").config, exploration: { scope: "all" },
+    targets: {
+      phone: { platform: "web", viewport: { width: 390, height: 844 } },
+      wide: { platform: "web", viewport: { width: 1440, height: 900 } },
+    },
   }));
   await writeFile(join(base, "index.html"), "<h1>Before</h1>");
   git(base, ["add", "."]);
@@ -308,6 +312,13 @@ test("web CI captures a PR without comment credentials and rejects another PR be
   const capture = spawnSync(process.execPath, ["dist/cli.js", "capture:review", "--platform", "web", "--base-project", base,
     "--head-project", head, "--pull-request", file, "--output", output], { env, encoding: "utf8", timeout: 90000 });
   assert.equal(capture.status, 0, capture.stderr + capture.stdout);
+  for (const [id, width] of [["phone", 390], ["wide", 1440]]) {
+    const target = join(output, "targets", id);
+    const execution = JSON.parse(await readFile(join(target, "head-export", "execution.json"), "utf8"));
+    assert.equal(execution.viewport.width, width);
+    const { publicReview } = JSON.parse(await readFile(join(target, "report-input.json"), "utf8"));
+    assert.deepEqual(publicReview.runtime.targets.map(entry => entry.id), ["phone", "wide"]);
+  }
   const publish = spawnSync(process.execPath, ["dist/cli.js", "ci:deploy-pages", "--repo", base, "--site", root, "--inputs", output,
     "--slug", "pr-24"], { env: { ...env, PR_NUMBER: "24", EXPLORE_HEAD_SHA: pr.head.sha, EXPLORE_BASE_SHA: pr.base.sha },
     encoding: "utf8", timeout: 10000 });
@@ -359,4 +370,57 @@ test("web CI captures a PR without comment credentials and rejects another PR be
     "GET /repos/acme/web/issues/23/comments",
     "POST /repos/acme/web/issues/23/comments",
   ]);
+});
+
+test("web workflow installs each configured browser once, including target overrides", async t => {
+  const project = await mkdtemp(join(tmpdir(), "explore-browser-config-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".expo-explore"));
+  const list = async options => {
+    await writeFile(join(project, ".expo-explore/config.yaml"), yamlStringify({ app: { platform: "web" }, ...options }));
+    const result = spawnSync(process.execPath, ["dist/cli.js", "config:targets", "--project", project], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).webBrowsers;
+  };
+  assert.deepEqual(await list({}), ["chromium"]);
+  assert.deepEqual(await list({ platforms: { web: { browser: "webkit" } } }), ["webkit"]);
+  assert.deepEqual(await list({ web: { browser: "firefox" }, targets: {
+    first: { platform: "web" }, second: { platform: "web", browser: "webkit" }, third: { platform: "web" },
+  } }), ["firefox", "webkit"]);
+});
+
+test("local web review keeps lockfile-free checkouts clean and skips builds for documentation changes", async t => {
+  const project = await mkdtemp(join(tmpdir(), "explore-local-web-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  git(project, ["init", "-b", "main"]);
+  await mkdir(join(project, ".expo-explore"));
+  await writeFile(join(project, ".expo-explore/config.yaml"), yamlStringify({
+    ...webFixture("static-html").config, web: { viewports: { desktop: { width: 800, height: 600 } } },
+  }));
+  await writeFile(join(project, ".gitignore"), "node_modules/\n");
+  await writeFile(join(project, "package.json"), JSON.stringify({ name: "plain", private: true }));
+  await writeFile(join(project, "index.html"), "<h1>Before</h1>");
+  git(project, ["add", "."]);
+  git(project, ["commit", "-m", "base"]);
+  const review = async () => {
+    const result = await runLocalReview({ project, platform: "web", cache: false, base: "HEAD~1", head: "HEAD",
+      environment: { ...process.env, npm_config_offline: "true", npm_config_package_lock: "true" } });
+    t.after(() => rm(result.work, { recursive: true, force: true }));
+    assert.equal(result.reports.length, 1);
+    return JSON.parse(await readFile(join(result.reports[0].directory, "review.json"), "utf8")).review;
+  };
+  await writeFile(join(project, "index.html"), "<h1>After</h1>");
+  git(project, ["commit", "-am", "heading"]);
+  assert.ok((await review()).surfaces.some(row => row.headImage && row.baseImage));
+
+  // The build is intentionally unusable. A docs-only edit must skip it and keep the route inventory.
+  await writeFile(join(project, "package.json"), JSON.stringify({ name: "plain", devDependencies: { vite: "*" },
+    scripts: { build: "node -e 'process.exit(1)'" } }));
+  git(project, ["commit", "-am", "add build step"]);
+  await writeFile(join(project, "README.md"), "# Docs");
+  git(project, ["add", "."]);
+  git(project, ["commit", "-m", "docs"]);
+  const unchanged = await review();
+  assert.ok(unchanged.surfaces.length > 0);
+  assert.ok(unchanged.surfaces.every(row => !row.headImage && !row.baseImage));
 });

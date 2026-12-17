@@ -44,6 +44,7 @@ export type WebCaptureOptions = {
   commit: string;
   config: ExploreConfig;
   surfaces: readonly WebCaptureSurface[];
+  viewportTargets?: readonly ResolvedWebViewportTarget[];
   outputDirectory: string;
   outputDirectoryForTarget?: (targetId: string) => string;
   origin?: string;
@@ -101,6 +102,7 @@ export type WebCaptureTimings = {
 export type WebCaptureResult = {
   targets: WebViewportCaptureResult[];
   timings: WebCaptureTimings;
+  /** The first viewport. Each target records its own engine and version in execution. */
   browser: WebBrowser;
   browserVersion: string;
 };
@@ -321,7 +323,7 @@ async function waitForPageSettled(page: Page): Promise<void> {
   await page.waitForTimeout(POST_PAINT_SETTLE_MS);
 }
 
-async function launchPlaywrightBrowser(browserName: WebBrowser): Promise<{ browser: Browser; version: string }> {
+async function launchPlaywrightBrowser(browserName: WebBrowser): Promise<Browser> {
   let playwright: typeof import("playwright-core");
   try {
     playwright = await import("playwright-core");
@@ -344,8 +346,7 @@ async function launchPlaywrightBrowser(browserName: WebBrowser): Promise<{ brows
     });
   }
   try {
-    const browser = await browserType.launch({ headless: true });
-    return { browser, version: browser.version() };
+    return await browserType.launch({ headless: true });
   } catch (error) {
     throw new CiError({
       code: "PLAYWRIGHT_BROWSER_LAUNCH_FAILED",
@@ -368,7 +369,7 @@ function redactSnapshotNodes(nodes: readonly WebSnapshotNode[], redact: (text: s
 
 /**
  * Multi-viewport headless Playwright web capture engine.
- * Builds and serves the web app ONCE on 127.0.0.1 loopback, launches ONE headless browser,
+ * Builds and serves the web app ONCE on 127.0.0.1 loopback, reuses one headless browser per engine,
  * and captures all configured viewports × color schemes in isolated `BrowserContext`s,
  * exporting a validated Explore `CaptureBundle` + `ExploreMap` + `execution.json` per viewport target.
  */
@@ -384,7 +385,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
   }
 
   const projectDir = await realpath(resolve(options.project));
-  const viewportTargets = webViewportTargets(options.config);
+  const viewportTargets = options.viewportTargets ?? webViewportTargets(options.config);
   if (viewportTargets.length === 0) {
     throw new CiError({
       code: "CONFIG_INVALID",
@@ -395,7 +396,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
   }
 
   const schemes = resolveColorSchemesForWeb(options.config, options.colorSchemes);
-  const browserName: WebBrowser = options.config.web?.browser ?? "chromium";
+  const active = options.surfaces.length > 0;
   const side = options.side ?? "head";
   const environment = options.environment ?? process.env;
   const samplesPerSurface = Math.max(1, Math.floor(options.samplesPerSurface ?? DEFAULT_SAMPLES_PER_SURFACE));
@@ -417,7 +418,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
     });
   }
 
-  const applicableSetup = filterApplicableSetup(options.config.setup, options.surfaces);
+  const applicableSetup = active ? filterApplicableSetup(options.config.setup, options.surfaces) : [];
   const explorationInputs = createExplorationInputs({
     ...(applicableSetup.length ? { setup: applicableSetup } : {}),
     environment,
@@ -449,14 +450,13 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
 
   const workDir = await mkdtemp(join(tmpdir(), "expo-explore-web-work-"));
   let preparedApp: PreparedWebApp | undefined;
-  let browser: Browser | undefined;
+  const browsers = new Map<WebBrowser, Browser>();
 
   try {
     options.signal?.throwIfAborted();
-    let origin: string;
-    if (options.origin) {
-      origin = new URL(options.origin).origin;
-    } else {
+    // Even an empty selection exports a bundle for each viewport so the report retains its route inventory.
+    let origin = options.origin ? new URL(options.origin).origin : undefined;
+    if (active && !origin) {
       const prepareStart = Date.now();
       say("building and starting web application");
       preparedApp = await timingRecorder.measure("configuration", () =>
@@ -471,14 +471,6 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
       origin = preparedApp.origin;
     }
 
-    options.signal?.throwIfAborted();
-    const launchStart = Date.now();
-    say(`launching headless Playwright ${browserName}`);
-    const launched = await timingRecorder.measure("session-start", () => launchPlaywrightBrowser(browserName));
-    browser = launched.browser;
-    const browserVersion = launched.version;
-    timings.browserLaunchMs = Date.now() - launchStart;
-
     let iconAttempted = false;
     let appIconPng: Buffer | undefined;
 
@@ -486,6 +478,16 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
 
     for (const target of viewportTargets) {
       options.signal?.throwIfAborted();
+      const browserName = target.browser;
+      let browser = browsers.get(browserName);
+      if (active && !browser) {
+        const launchStart = Date.now();
+        say(`launching headless Playwright ${browserName}`);
+        browser = await timingRecorder.measure("session-start", () => launchPlaywrightBrowser(browserName));
+        browsers.set(browserName, browser);
+        timings.browserLaunchMs += Date.now() - launchStart;
+      }
+      const browserVersion = browser?.version() ?? "not-launched";
       const targetStart = Date.now();
       const targetTimings: WebCaptureTimings["targets"][string] = {
         totalMs: 0,
@@ -540,6 +542,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
 
         for (const [schemeIndex, scheme] of schemes.entries()) {
           options.signal?.throwIfAborted();
+          if (!browser || !origin) break;
           const isPrimary = schemeIndex === 0;
           const schemeTimings = { setupMs: 0, surfaces: {} as Record<string, number> };
           targetTimings.schemes[scheme] = schemeTimings;
@@ -864,11 +867,11 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
     return {
       targets: results,
       timings,
-      browser: browserName,
-      browserVersion,
+      browser: viewportTargets[0]!.browser,
+      browserVersion: browsers.get(viewportTargets[0]!.browser)?.version() ?? "not-launched",
     };
   } finally {
-    await browser?.close().catch(() => undefined);
+    await Promise.all([...browsers.values()].map(browser => browser.close().catch(() => undefined)));
     await preparedApp?.dispose().catch(() => undefined);
     await rm(workDir, { recursive: true, force: true });
   }

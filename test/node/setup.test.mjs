@@ -252,3 +252,18 @@ test("non-interactive setup uses the wizard defaults and names a missing bundle 
   await json("app.json", { expo: { name: "Test app" } });
   await assert.rejects(runExploreSetup({ project, nonInteractive: true }), /No iOS bundle identifier found.*--bundle-id/);
 });
+
+test("setup infers the router for the requested platform and leaves Next.js migrations on auto", async t => {
+  const { project, json } = await fixture(t);
+  await json("app.json", { expo: { ios: { bundleIdentifier: "com.example.app" }, android: { package: "com.example.app" } } });
+  await json("eas.json", { build: { explore: { ios: { simulator: true }, android: { buildType: "apk" } } } });
+  const dependencies = { expo: "*", "@react-navigation/native": "*", "react-router-dom": "*" };
+  await json("package.json", { dependencies });
+  const provider = async platform => (await runExploreSetup({ project, platform, nonInteractive: true, dryRun: true })).config.navigation.provider;
+  assert.equal(await provider("ios"), "react-navigation");
+  assert.equal(await provider("android"), "react-navigation");
+  assert.equal(await provider("web"), "react-router");
+  await json("package.json", { dependencies: { ...dependencies, next: "*" } });
+  assert.equal(await provider("web"), "auto");
+  assert.equal(await provider("ios"), "react-navigation");
+});

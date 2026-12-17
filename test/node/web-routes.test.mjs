@@ -818,3 +818,59 @@ for (const fixture of WEB_FIXTURES) {
     }
   });
 }
+
+test("React Router shares the entry and nested shell imports without sharing sibling screens", () => {
+  const fixture = WEB_FIXTURES.find(app => app.id === "react-router");
+  const baseFiles = readDirectorySnapshot(fixture.baseDir);
+  const main = baseFiles.get("src/main.jsx");
+  baseFiles.set("src/main.jsx", 'import Banner from "./Banner";\n' + main.replace("<RouterProvider", "<Banner /><RouterProvider"));
+  baseFiles.set("src/Banner.jsx", 'import { title } from "/src/title"; export default () => <header>{title}</header>;');
+  baseFiles.set("src/title.js", 'export const title = "Summer";');
+  for (const [file, replacement] of [
+    ["src/main.jsx", main],
+    ["src/Banner.jsx", "export default () => <header>Winter</header>;"],
+    ["src/title.js", 'export const title = "Winter";'],
+    ["src/routes/Products.jsx", "export default () => <main>Winter</main>;"],
+  ]) {
+    const headFiles = new Map(baseFiles).set(file, replacement);
+    const plan = createSourceCapturePlan({
+      baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
+      changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web", parameters: fixture.config.parameters,
+    });
+    assert.equal(plan.conservative, false);
+    assert.deepEqual(plan.surfaces.filter(row => row.status === "modified").map(row => row.headSurface.logicalPath).sort(),
+      file.includes("/routes/") ? ["/products"] : ["/", "/products", "/products/:id", "/settings"], file);
+  }
+});
+
+test("auto discovers both Next.js routers and scopes changes to the affected route", () => {
+  const baseFiles = new Map([
+    ["package.json", JSON.stringify({ dependencies: { next: "*" } })],
+    ["app/page.tsx", "export default () => <main>Home</main>;"],
+    ["pages/index.tsx", "export default () => null;"],
+    ["pages/legacy.tsx", "export default () => <main>Old</main>;"],
+  ]);
+  const headFiles = new Map(baseFiles).set("pages/legacy.tsx", "export default () => <main>New</main>;");
+  for (const mode of ["changes", "all"]) {
+    const plan = createSourceCapturePlan({
+      baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles, mode, provider: "auto",
+      changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web",
+    });
+    assert.deepEqual(plan.surfaces.map(row => row.headSurface.routeFile), ["app/page.tsx", "pages/legacy.tsx"]);
+    assert.deepEqual(plan.surfaces.filter(row => row.headCapture).map(row => row.headSurface.path),
+      mode === "changes" ? ["/legacy"] : ["/", "/legacy"]);
+  }
+  assert.deepEqual(discoverRoutes(baseFiles, { platform: "web", provider: "nextjs-app" }).routes.map(route => route.path), ["/"]);
+});
+
+test("native auto discovery ignores a parallel browser router", () => {
+  const files = readDirectorySnapshot(WEB_FIXTURES.find(app => app.id === "react-navigation-web").baseDir);
+  files.set("package.json", JSON.stringify({ dependencies: { expo: "*", "@react-navigation/native": "*", "react-router-dom": "*" } }));
+  files.set("src/App.web.tsx", 'import { createBrowserRouter } from "react-router-dom"; export const router = createBrowserRouter([{ path: "/site", element: <div /> }]);');
+  for (const platform of ["ios", "android"]) {
+    const result = discoverRoutes(files, { platform, scheme: "example" });
+    assert.deepEqual(result.routes.map(route => route.path).sort(), ["/", "/feed", "/settings"]);
+    assert.ok(result.routes.every(route => route.provider === "react-navigation"));
+  }
+  assert.deepEqual(discoverRoutes(files, { platform: "web" }).routes.map(route => route.path), ["/site"]);
+});

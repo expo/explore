@@ -30,8 +30,11 @@ function screenshot(width, height, color, card) {
 }
 
 /** One target's manifest (the `explore.preview-manifest/1` a static site serves) and the assets it names. */
-function siteTarget(target) {
+function siteTarget(target, tallerSide) {
   const { width, height } = target;
+  const baseHeight = tallerSide === "before" ? height * 2 : height;
+  const headHeight = tallerSide === "after" ? height * 2 : height;
+  const canvasHeight = Math.max(baseHeight, headHeight);
   const card = { x: Math.round(width * 0.1), y: Math.round(height * 0.2), width: Math.round(width * 0.5), height: Math.round(height * 0.2) };
   const files = new Map();
   const asset = bytes => {
@@ -39,18 +42,18 @@ function siteTarget(target) {
     files.set(`assets/${sha256}.png`, bytes);
     return sha256;
   };
-  const base = asset(screenshot(width, height, target.color));
-  const head = asset(screenshot(width, height, target.color, card));
+  const base = asset(screenshot(width, baseHeight, target.color));
+  const head = asset(screenshot(width, headHeight, target.color, card));
   const settings = asset(screenshot(width, height, [120, 120, 120], { x: 0, y: 0, width, height: Math.round(height * 0.1) }));
   const baseSha = "a".repeat(40), headSha = "b".repeat(40), timestamp = "2026-12-01T00:00:00.000Z";
   const pullRequest = { repositoryId: "1", repository: "expo/web-fixture", number: 42, title: "Redesign the home card",
     url: "https://github.com/expo/web-fixture/pull/42", base: { ref: "main", sha: baseSha }, head: { ref: "feature/card", sha: headSha } };
-  const image = (side, sha256) => ({ url: `https://artifact.expo-explore.invalid/${sha256}.png`, sha256, width, height,
-    capturedAt: timestamp, sourceCommit: pullRequest[side].sha, buildId: `web-${side}` });
+  const image = (side, sha256) => ({ url: `https://artifact.expo-explore.invalid/${sha256}.png`, sha256, width,
+    height: sha256 === base ? baseHeight : sha256 === head ? headHeight : height, capturedAt: timestamp, sourceCommit: pullRequest[side].sha, buildId: `web-${side}` });
   const route = (id, path) => ({ id, route: path, routeFile: `app/${id}.tsx`, sourceFiles: [], variant: "default", kind: "screen",
     provider: "expo-router", path, logicalPath: `app/${id}.tsx` });
   const captured = { status: "captured", attempts: 1, landing: "verified" };
-  const normalizedRect = { x: (card.x * 100) / width, y: (card.y * 100) / height, width: (card.width * 100) / width, height: (card.height * 100) / height };
+  const normalizedRect = { x: (card.x * 100) / width, y: (card.y * 100) / canvasHeight, width: (card.width * 100) / width, height: (card.height * 100) / canvasHeight };
   const review = {
     contract: "explore.review", mode: "all", createdAt: timestamp, runId: "777", runAttempt: "1", pullRequest,
     runtime: { projectId: "web-project", buildId: "web-head", gitCommit: headSha, appName: "Web Fixture", platform: "web", platforms: ["web"],
@@ -73,12 +76,12 @@ function siteTarget(target) {
 }
 
 /** Serve the Viewer's sources as the static site's index.html under SITE, with the site's files beside it. */
-async function openSite(t, { viewport = { width: 1600, height: 1000 }, search = "" } = {}) {
+async function openSite(t, { viewport = { width: 1600, height: 1000 }, search = "", tallerSide } = {}) {
   const site = new Map();
   const reports = TARGETS.map((target, changes) => ({ target: target.id, platform: "web", label: target.label, changes, device: `${target.width}×${target.height}` }));
   site.set("reports.json", JSON.stringify(reports));
   for (const target of TARGETS) {
-    const { manifest, files } = siteTarget(target);
+    const { manifest, files } = siteTarget(target, target.id === "web-desktop" ? tallerSide : undefined);
     site.set(`targets/${target.id}.json`, manifest);
     if (target.id === "web-desktop") site.set("manifest.json", manifest);
     for (const [path, bytes] of files) site.set(path, bytes);
@@ -272,3 +275,37 @@ test("Flip and Swipe give a wide desktop screenshot the whole width, Split half 
   await page.waitForTimeout(300);
   assert.deepEqual(errors, []);
 });
+
+for (const tallerSide of ["before", "after"]) {
+  test(`web comparisons align both images and outlines when ${tallerSide} is taller`, { timeout: 90_000 }, async t => {
+    const { page, errors } = await openSite(t, { tallerSide });
+    await expect(page.locator(".collapsed-target")).toContainText("Desktop");
+    await page.keyboard.press("c");
+    await expect(page.locator(".compare-section")).toBeVisible();
+    for (const [key, mode] of [["1", "split"], ["2", "swipe"], ["3", "flip"]]) {
+      await page.keyboard.press(key);
+      const stage = page.locator(`.compare-stage.mode-${mode}`);
+      await expect(stage).toBeVisible();
+      const images = stage.locator('img[data-screenshot-state="ready"]');
+      await expect(images).toHaveCount(2);
+      const measurements = await images.evaluateAll(nodes => nodes.map(img => {
+        const box = img.getBoundingClientRect();
+        const { objectFit, objectPosition } = getComputedStyle(img);
+        const width = Math.min(box.width, box.height * img.naturalWidth / img.naturalHeight);
+        return { width, height: box.height, objectFit, objectPosition };
+      }));
+      assert.ok(Math.abs(measurements[0].width - measurements[1].width) < 1, mode);
+      for (const image of measurements) {
+        assert.equal(image.objectFit, "contain");
+        assert.equal(image.objectPosition, "50% 0%");
+        assert.ok(Math.abs(image.height - image.width * 1800 / 1440) < 2, mode);
+      }
+      // The changed card starts at y=180 on the 1800px canvas. The outline adds a little padding.
+      const outline = stage.locator(".visual-change-outline").first();
+      await expect(outline).toBeAttached();
+      const top = await outline.evaluate(node => parseFloat(node.style.top));
+      assert.ok(top >= 9 && top <= 10, `${mode} outline starts at ${top}%`);
+    }
+    assert.deepEqual(errors, []);
+  });
+}

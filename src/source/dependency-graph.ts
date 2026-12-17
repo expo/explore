@@ -67,11 +67,8 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
   const resolveModule = (importer: string, specifier: string): string | undefined => {
     const clean = specifier.split(/[?#]/)[0]!;
     if (!clean) return undefined;
-    if (platform === "web" && clean.startsWith("/") && !clean.startsWith("//") && STYLESHEET.test(clean)) {
-      const stylesheet = posix.normalize(clean).slice(1);
-      return files.has(stylesheet) ? stylesheet : undefined;
-    }
-    const base = resolveTsconfigAlias(alias, clean)
+    const rootRelative = platform === "web" && clean.startsWith("/") && !clean.startsWith("//");
+    const base = rootRelative ? posix.normalize(clean).slice(1) : resolveTsconfigAlias(alias, clean)
       ?? (clean.startsWith(".") ? posix.normalize(posix.join(posix.dirname(importer), clean))
         : resolveTsconfigBaseUrl(alias, clean));
     if (!base) return undefined;
@@ -189,7 +186,7 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     return [...new Set(dependencies)].sort();
   };
 
-  const imports = (path: string): string[] => {
+  const imports = (path: string, sharedEntry = false): string[] => {
     const cached = cache.get(path);
     if (cached) return cached;
     const dependencies: string[] = [];
@@ -215,7 +212,9 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     }
     const add = (node: ts.Expression | undefined) => {
       if (!node || !ts.isStringLiteralLike(node)) {
-        unresolved.add(`Dynamic runtime import: ${path}`);
+        const matches = sharedEntry && node ? boundedTemplateMatches(path, node) : undefined;
+        if (matches !== undefined) dependencies.push(...matches);
+        else unresolved.add(`Dynamic runtime import: ${path}`);
         return;
       }
       const specifier = node.text;
@@ -242,9 +241,8 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     return dependencies;
   };
 
-  // The browser entry can differ from the router declaration. Share its styles and bounded
-  // relative computed imports (e.g. `./locales/${locale}.js`), while preserving conservative
-  // capture for unbounded dynamic imports without pulling sibling routes from `./router`.
+  // Bound computed imports in the browser shell (e.g. `./locales/${locale}.js`) to
+  // their matching files. An unknown path still requires conservative capture.
   const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const boundedTemplateMatches = (importer: string, node: ts.Expression): string[] | undefined => {
     if (!ts.isTemplateExpression(node)) return undefined;
@@ -271,44 +269,6 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     const pattern = new RegExp(`^${escapeRegExp(normalizedDir + filePrefix)}${middlePattern}[^/]+${suffixPattern}$`, "i");
     return [...files.keys()].filter(candidate => !/(?:^|\/)surfaces?\.json$/.test(candidate) && pattern.test(candidate)).sort();
   };
-  const entrySharedDependencies = (path: string): string[] => {
-    if (!/\.[cm]?[jt]sx?$/.test(path)) return [];
-    const source = files.get(path);
-    if (source === undefined) return [];
-    const ast = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
-    const shared: string[] = [];
-    const collectStaticStyle = (node: ts.Expression | undefined) => {
-      if (!node || !ts.isStringLiteralLike(node)) return;
-      const resolved = resolveModule(path, node.text);
-      if (resolved && STYLESHEET.test(resolved)) shared.push(resolved);
-    };
-    const collectDynamic = (node: ts.Expression | undefined) => {
-      if (!node) {
-        unresolved.add(`Dynamic runtime import: ${path}`);
-        return;
-      }
-      if (ts.isStringLiteralLike(node)) {
-        collectStaticStyle(node);
-        return;
-      }
-      const bounded = boundedTemplateMatches(path, node);
-      if (bounded !== undefined) shared.push(...bounded);
-      else unresolved.add(`Dynamic runtime import: ${path}`);
-    };
-    const visit = (node: ts.Node): void => {
-      if (ts.isImportDeclaration(node)) {
-        if (!node.importClause?.isTypeOnly) collectStaticStyle(node.moduleSpecifier);
-      } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-        if (!node.isTypeOnly) collectStaticStyle(node.moduleSpecifier);
-      } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
-        || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
-        collectDynamic(node.arguments[0]);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(ast);
-    return shared;
-  };
   const reactRouterShared = new Set<string>();
   if (routes.some(route => route.provider === "react-router")) {
     const assets = ["index.html", "index.htm", "public/index.html", "public/index.htm"]
@@ -319,19 +279,24 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
         if (/^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(path)) scripts.push(path);
       }
     }
-    for (const path of assets) {
-      if (STYLESHEET.test(path)) reactRouterShared.add(path);
-    }
-    for (const path of scripts.flatMap(entrySharedDependencies)) {
+    // Follow the application shell, including providers and banners, only up to the
+    // route components. Their imports belong to the individual routes below.
+    const routeComponents = new Set(routes.flatMap(route => route.sourceFiles));
+    const pending = [...scripts, ...assets.filter(path => STYLESHEET.test(path))];
+    while (pending.length) {
+      const path = pending.pop()!;
+      if (reactRouterShared.has(path)) continue;
       reactRouterShared.add(path);
+      for (const dependency of imports(path, true)) {
+        if (!routeComponents.has(dependency)) pending.push(dependency);
+      }
     }
   }
 
   return {
     routes: routes.map((surface) => {
-      const visited = new Set<string>();
+      const visited = new Set<string>(surface.provider === "react-router" ? reactRouterShared : []);
       const pending = [surface.routeFile, ...surface.sourceFiles];
-      if (surface.provider === "react-router") pending.push(...reactRouterShared);
       let directory = posix.dirname(surface.routeFile);
       while (directory !== "." && directory !== "/") {
         const suffixes = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""].flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`));

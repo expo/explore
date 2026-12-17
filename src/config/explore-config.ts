@@ -621,6 +621,16 @@ export function webViewportTargets(config: ExploreConfig): ResolvedWebViewportTa
   });
 }
 
+/** The web workflow builds each revision once for all named targets and their viewports. */
+export function configuredWebViewports(config: ExploreConfig): ResolvedWebViewportTarget[] {
+  const targets = configTargets(config).filter(target => target.platform === "web")
+    .flatMap(target => webViewportTargets(resolveTargetConfig(config, { target: target.id })));
+  if (new Set(targets.map(target => target.id)).size !== targets.length) {
+    fail("Web targets expand to duplicate viewport IDs", "targets", "Give each web target a distinct, shorter id.");
+  }
+  return targets;
+}
+
 /** The targets a configuration captures, in order: its `targets`, else one per platform, named after it. */
 export function configTargets(config: ExploreConfig): RunTarget[] {
   if (!config.targets) return configPlatforms(config).map(platform => ({ id: platform, platform, label: PLATFORM_LABELS[platform] }));

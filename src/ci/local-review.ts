@@ -184,7 +184,7 @@ export async function installDependencies(project: string, logFile: string, envi
   if (!layout.manager) {
     if (options.allowMissingLockfile) {
       if (!await exists(join(project, "package.json"))) return;
-      const command = `npm install --ignore-scripts --no-audit --no-fund --prefix "${layout.installDir}"`;
+      const command = `npm install --no-package-lock --ignore-scripts --no-audit --no-fund --prefix "${layout.installDir}"`;
       const result = spawnSync("sh", ["-c", command], { cwd: layout.root, env: appEnvironment(environment), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
       await writeFile(logFile, `$ ${command}\n${result.stdout ?? ""}${result.stderr ?? ""}`);
       if (result.status !== 0) throw new CiError({ code: "LOCAL_REVIEW_INSTALL_FAILED", stage: "preflight", message: `Installing the app's dependencies failed: ${command}`,
