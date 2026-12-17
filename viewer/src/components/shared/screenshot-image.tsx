@@ -33,6 +33,19 @@ function dimension(value: number | string | undefined): number | undefined {
 }
 
 /**
+ * A screenshot's shape, for its frame: a phone's portrait screen keeps its rounded corners, a landscape capture (a
+ * desktop or tablet browser window) gets a window's, and a full-page web capture far taller than any screen is `tall`.
+ */
+export type ScreenshotOrientation = "portrait" | "landscape" | "tall";
+
+export function screenshotOrientation(width: number | string | undefined, height: number | string | undefined): ScreenshotOrientation | undefined {
+  const w = dimension(width);
+  const h = dimension(height);
+  if (!w || !h) return undefined;
+  return w > h ? "landscape" : h / w > 3 ? "tall" : "portrait";
+}
+
+/**
  * A transparent image of the screenshot's size. Chrome draws an `<img>` without a source as a
  * broken-image icon beside its alt text; this stand-in keeps the element measurable for the
  * intersection observer and its frame (the caller's border and background) in place instead.
@@ -85,6 +98,8 @@ export function ScreenshotImage({ src, loading, indicator, fallback, holdPreviou
   const [lastSource, setLastSource] = useState(src);
   // With `holdPrevious`, the picture of the source before, kept on screen until the new one has decoded.
   const [held, setHeld] = useState<string>();
+  // The size the picture turned out to have, when the caller did not say: its frame follows its shape.
+  const [natural, setNatural] = useState<{ source: string | undefined; width: number; height: number }>();
   const embedded = typeof src === "string" && isEmbeddedArtifactUrl(src);
   // A new source starts over: a fresh attempt, even for one that failed before, and never a URL
   // resolved on an earlier visit, which was released on leaving and may since have been revoked.
@@ -181,13 +196,20 @@ export function ScreenshotImage({ src, loading, indicator, fallback, holdPreviou
   // The caller hears the screenshot's own load and error events and a failed resolve (dispatched
   // above, so untrusted), never the stand-in's.
   const isScreenshot = (event: SyntheticEvent<HTMLImageElement>) => Boolean(url) && event.currentTarget.getAttribute("src") === url;
+  const orientation = screenshotOrientation(props.width, props.height)
+    ?? (natural && natural.source === src ? screenshotOrientation(natural.width, natural.height) : undefined);
   const status = {
     "data-screenshot-state": state,
+    "data-screenshot-orientation": orientation,
     // A held picture stays shown while the new one loads; every other waiting image is hidden at once.
     "data-screenshot-held": state === "loading" && held ? "" : undefined,
     "data-screenshot-reveal": state === "ready" && revealed === url ? "" : undefined,
     onLoad: (event: SyntheticEvent<HTMLImageElement>) => {
       if (!isScreenshot(event)) return;
+      const { naturalWidth, naturalHeight } = event.currentTarget;
+      if (naturalWidth > 0 && naturalHeight > 0 && (!natural || natural.source !== src || natural.width !== naturalWidth || natural.height !== naturalHeight)) {
+        setNatural({ source: src, width: naturalWidth, height: naturalHeight });
+      }
       show(event.currentTarget, url!);
       onLoad?.(event);
     },

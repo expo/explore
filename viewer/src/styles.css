@@ -2449,6 +2449,8 @@ html [data-sonner-toaster][data-sonner-theme] {
   background: var(--element); color: var(--secondary); font: inherit; font-size: 12.5px; font-weight: 500; line-height: 16px; white-space: nowrap; cursor: pointer;
 }
 .collapsed-platform > svg { flex: none; width: 9px; height: 9px; }
+/* A web target's device (Mobile, Tablet, Desktop) leads its chip, crisp at the label's size. */
+.collapsed-platform > svg.collapsed-platform-icon { width: 13px; height: 13px; margin-left: -2px; stroke-width: 2; }
 /* What the phone's fit leaves out (AppPill's data-drop) is not drawn. */
 .phone-layout .collapsed-app-identity[data-drop~="name"] > strong { display: none; }
 .phone-layout .collapsed-app-identity[data-drop~="pr"] > .tooltip-anchor:has(> .collapsed-pr) { display: none; }
@@ -2526,3 +2528,13 @@ html [data-sonner-toaster][data-sonner-theme] {
   text-align: center;
   opacity: 0.75;
 }
+
+/* Web reports: browser captures sit in a window's frame, with crisp small corners rather than a phone's rounded screen.
+   A landscape screenshot (a desktop or tablet browser window) gets the same frame on any platform. A full-page capture
+   keeps its own proportions: its frame grows with it and nothing stretches it. */
+:root[data-report-platform="web"] :is(.screen-node-image img, .screen-node-image > :is(.image-placeholder, .screenshot-backing),
+  .map-surface .screen-node-image, .map-surface .react-flow__node-screen, .screen-screenshot-target:focus-visible, .compare-frame, .visual-swipe),
+img[data-screenshot-orientation="landscape"],
+.compare-frame:has(img[data-screenshot-orientation="landscape"]) { border-radius: 6px; }
+:root[data-report-platform="web"] .canvas-active-frame::after { border-radius: 9px; }
+img[data-screenshot-orientation="tall"] { object-fit: contain; object-position: top center; }
