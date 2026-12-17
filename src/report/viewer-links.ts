@@ -44,6 +44,10 @@ export type ViewerLinkInput = {
   viewerUrl?: string;
   /** Stable GitHub upload-artifact URL; only set after upload succeeds. */
   artifactUrl?: string;
+  /** Published preview or static site URL (e.g. EAS `/p/<token>` or GitHub Pages `https://org.github.io/repo/explore/pr-42/`). */
+  previewUrl?: string;
+  /** Optional expiry epoch milliseconds for `previewUrl` (defaults to null / non-expiring). */
+  previewExpiresAt?: number | null;
   repository: string;
   headSha: string;
   runId: string;
@@ -89,28 +93,65 @@ function repositoryPath(repository: string): string {
 }
 
 const PREVIEW_PATH = /^\/p\/[a-z2-7]{32}$/;
+const STATIC_SITE_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
 
-/** Deep links on a verified preview URL (`https://<project>--<id>.expo.app/p/<token>`), same grammar as the central Viewer. */
-export function previewLinks(previewUrl: string, expiresAt: number | null, target?: string): PreviewLinks {
-  const url = safeHttpUrl(previewUrl, "preview URL");
-  if (url.protocol !== "https:" || url.search || url.hash || !PREVIEW_PATH.test(url.pathname)) {
-    throw new Error("preview URL must be an https token page without a query or fragment");
-  }
-  if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt <= 0)) throw new Error("preview expiry must be a timestamp or null");
+function isSafeStaticSitePathname(pathname: string, requireTrailingSlash: boolean): boolean {
+  if (requireTrailingSlash && !pathname.endsWith("/")) return false;
+  if (pathname === "/p" || pathname.startsWith("/p/")) return false;
+  if (pathname.includes("\\")) return false;
+  const trimmed = pathname.replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return true;
+  return trimmed.split("/").every(segment => segment !== "." && segment !== ".." && STATIC_SITE_SEGMENT.test(segment));
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
+}
+
+function buildDeepLinks(baseUrl: string, expiresAt: number | null, target?: string): PreviewLinks {
   const selection = target ? targetParameter(target) : undefined;
   const make = (params: Record<string, string> = {}) => {
-    const link = new URL(url.href);
-    // Several targets share one token page; `platform` or `target` picks this report's archive.
+    const link = new URL(baseUrl);
+    // Several targets share one page; `platform` or `target` picks this report's archive.
     if (selection) link.searchParams.set(...selection);
     for (const [key, value] of Object.entries(params)) link.searchParams.set(key, value);
     return link.href;
   };
-  return { open: make(), expiresAt,
+  return {
+    open: make(),
+    expiresAt,
     focus: (status) => make({ focus: status, inspect: "diff" }),
     surface: (id) => {
       if (!SURFACE_ID.test(id)) throw new Error("route id is invalid");
       return make({ view: "compare", screen: id });
-    } };
+    },
+  };
+}
+
+/**
+ * Deep links on a self-contained static Explore site (such as GitHub Pages `https://org.github.io/repo/explore/pr-42/`).
+ * Preserves the full subpath, normalizes a trailing slash, and appends `?target=<id>` (or `?platform=<id>`) and Viewer deep-link params.
+ */
+export function staticSiteLinks(siteUrl: string, target?: string): PreviewLinks {
+  const url = safeHttpUrl(siteUrl, "static site URL");
+  const allowedProtocol = url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
+  if (!allowedProtocol || url.search || url.hash || !isSafeStaticSitePathname(url.pathname, false)) {
+    throw new Error("static site URL must be an https directory URL without a query or fragment");
+  }
+  if (!url.pathname.endsWith("/")) url.pathname = `${url.pathname}/`;
+  return buildDeepLinks(url.href, null, target);
+}
+
+/** Deep links on a verified preview URL (`https://<project>--<id>.expo.app/p/<token>` or a static site directory URL), same grammar as the central Viewer. */
+export function previewLinks(previewUrl: string, expiresAt: number | null, target?: string): PreviewLinks {
+  const url = safeHttpUrl(previewUrl, "preview URL");
+  const isTokenPage = PREVIEW_PATH.test(url.pathname);
+  const isStaticDir = isSafeStaticSitePathname(url.pathname, true);
+  if (url.protocol !== "https:" || url.search || url.hash || (!isTokenPage && !isStaticDir)) {
+    throw new Error("preview URL must be an https token page or static site URL without a query or fragment");
+  }
+  if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt <= 0)) throw new Error("preview expiry must be a timestamp or null");
+  return buildDeepLinks(url.href, expiresAt, target);
 }
 
 export function viewerLinks(input: ViewerLinkInput): ViewerLinks {
@@ -129,6 +170,11 @@ export function viewerLinks(input: ViewerLinkInput): ViewerLinks {
     || !new RegExp(`^/${repositoryPath(input.repository).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/actions/runs/${input.runId}/artifacts/[1-9][0-9]*$`).test(artifact.pathname))) {
     throw new Error("artifact URL must identify an artifact from this repository and run");
   }
+  const preview = input.previewUrl
+    ? (PREVIEW_PATH.test(safeHttpUrl(input.previewUrl, "preview URL").pathname)
+      ? previewLinks(input.previewUrl, input.previewExpiresAt ?? null, targetId)
+      : staticSiteLinks(input.previewUrl, targetId))
+    : undefined;
   return {
     viewer: artifact ? (() => {
       const make = (params: Record<string, string> = {}) => {
@@ -147,6 +193,7 @@ export function viewerLinks(input: ViewerLinkInput): ViewerLinks {
           return make({ view: "compare", screen: id });
         } };
     })() : null,
+    ...(preview ? { preview } : {}),
     download: artifact ? artifact.href : null,
     run: `${repository}/actions/runs/${encodeURIComponent(input.runId)}/attempts/${encodeURIComponent(input.runAttempt)}`,
     config: `${repository}/blob/${input.headSha}/${input.configPath.split("/").map(encodeURIComponent).join("/")}`,

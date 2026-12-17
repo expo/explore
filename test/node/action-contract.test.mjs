@@ -14,12 +14,14 @@ const baselineSource = await readFile(new URL("../../templates/explore-baseline.
 const baseline = parse(baselineSource);
 const compareSource = await readFile(new URL("../../templates/explore-compare.yml", import.meta.url), "utf8");
 const compare = parse(compareSource);
-const workflows = [review, baseline, compare];
+const webReviewSource = await readFile(new URL("../../templates/explore-web-review.yml", import.meta.url), "utf8");
+const webReview = parse(webReviewSource);
+const workflows = [review, baseline, compare, webReview];
 
-test("one review, one baseline and one compare template replace all duplicate CI entrypoints", async () => {
+test("one review, one web review, one baseline and one compare template replace all duplicate CI entrypoints", async () => {
   const names = (await readdir(new URL("../../templates/", import.meta.url))).filter(name => name.endsWith(".yml"));
-  assert.deepEqual(names.sort(), ["explore-baseline.yml", "explore-compare.yml", "explore-review.yml"]);
-  for (const source of [actionSource, reviewSource, baselineSource, compareSource]) {
+  assert.deepEqual(names.sort(), ["explore-baseline.yml", "explore-compare.yml", "explore-review.yml", "explore-web-review.yml"]);
+  for (const source of [actionSource, reviewSource, baselineSource, compareSource, webReviewSource]) {
     assert.doesNotMatch(source, /surface_manifest|surfaces\.json|runtime_probe|--keyless|KEYLESS|claude-code|agent_sandbox|report:export|report:comment/);
   }
   for (const removed of ["surface_manifest", "impact_plan", "runtime_probe_url", "keyless", "agent_sandbox", "bundle_id"]) {
@@ -42,6 +44,12 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.equal(review.jobs.capture.permissions["pull-requests"], "write");
   assert.equal(review.jobs.report.permissions["pull-requests"], "write");
   assert.doesNotMatch(JSON.stringify(review.jobs.report), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
+  // Web review needs neither EXPO_TOKEN nor ffmpeg, and its publish job holds no provider secrets.
+  assert.doesNotMatch(webReviewSource, /EXPO_TOKEN|ffmpeg/);
+  assert.equal(webReview.jobs.publish.permissions.contents, "write");
+  assert.equal(webReview.jobs.publish.permissions["pull-requests"], "write");
+  assert.doesNotMatch(JSON.stringify(webReview.jobs.resolve), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
+  assert.doesNotMatch(JSON.stringify(webReview.jobs.publish), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
 });
 
 test("CI and capture templates use Node 24 without skipping browser coverage or enabling privileged caches", async () => {
@@ -119,7 +127,7 @@ test("trusted tools retain native agent runtimes while omitting development depe
   const builds = [action.runs.steps.find(step => step.name === "Build the pinned Explore CLI"),
     ...workflows.flatMap(workflow => Object.values(workflow.jobs)
       .flatMap(job => job.steps.filter(step => step.name === "Install Explore")))];
-  assert.equal(builds.length, 12, "composite action, review targets/capture/report/deploy/failure, baseline targets/baseline, and compare targets/capture/report/deploy install the trusted tools");
+  assert.equal(builds.length, 15, "composite action, review targets/capture/report/deploy/failure, baseline targets/baseline, compare targets/capture/report/deploy, and web review resolve/capture/publish install the trusted tools");
   for (const step of builds) {
     const install = step.run.split("\n").find(line => /^\s*npm ci\b/.test(line));
     assert.ok(install, step.name);

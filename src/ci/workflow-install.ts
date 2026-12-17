@@ -5,6 +5,7 @@ import { dirname, join, relative } from "node:path";
 import { EXPLORE_VERSION, TOOL_ROOT } from "../shared/package-paths.js";
 
 export const WORKFLOW_FILES = ["explore-review.yml", "explore-baseline.yml", "explore-compare.yml"] as const;
+export const WEB_WORKFLOW_FILES = ["explore-web-review.yml"] as const;
 /** Installed by setup but not needed for pull request reviews: doctor reports one that is missing as a warning. */
 export const OPTIONAL_WORKFLOW_FILES: ReadonlySet<string> = new Set(["explore-compare.yml"]);
 /** Written by setup before npm distribution; CI now installs @expo/explore instead. */
@@ -120,7 +121,9 @@ export function renderWorkflow(template: string, options: { projectDir: string; 
   let text = pinWorkflowVersion(template)
     .replace(/^(\s+APP_PROJECT_DIR:) \.$/gm, `$1 ${options.projectDir}`)
     .replace(/^(\s+APP_INSTALL_DIR:) \.$/gm, `$1 ${options.installDir}`);
-  if (options.manager && options.manager !== "npm") {
+  if (options.manager === undefined) {
+    text = text.replace(TEMPLATE_INSTALL, (_match, directory: string) => `echo "No lockfile detected; skipping app dependency install for ${directory}"`);
+  } else if (options.manager !== "npm") {
     text = text.replace(TEMPLATE_INSTALL, (_match, directory: string) => installCommand(options.manager!, directory));
   }
   if (options.manager === "bun") text = text.replace(INSTALL_STEP, (step, indent: string) => `${indent}${SETUP_BUN_STEP}\n${step}`);
@@ -186,11 +189,12 @@ export type CiInstallResult = { written: string[]; kept: string[]; notes: string
  * edited is regenerated from the current template; an edited one keeps its edits and only gets
  * its version and missing secret lines updated, unless `force` replaces it.
  */
-export async function installCiFiles(project: string, secretNames: readonly string[], options: { force?: boolean } = {}): Promise<CiInstallResult> {
+export async function installCiFiles(project: string, secretNames: readonly string[], options: { force?: boolean; workflowFiles?: readonly string[] } = {}): Promise<CiInstallResult> {
   const layout = await ciLayout(project);
+  const files = options.workflowFiles ?? WORKFLOW_FILES;
   const result: CiInstallResult = { written: [], kept: [], notes: [] };
   await mkdir(join(layout.root, ".github/workflows"), { recursive: true });
-  for (const name of WORKFLOW_FILES) {
+  for (const name of files) {
     const path = join(layout.root, ".github/workflows", name);
     const relativePath = `.github/workflows/${name}`;
     const template = await readFile(join(TOOL_ROOT, "templates", name), "utf8");
@@ -227,6 +231,7 @@ export async function installCiFiles(project: string, secretNames: readonly stri
     await writeFile(path, fresh, { flag: "wx" });
     result.written.push(relativePath);
   }
-  if (!layout.manager) result.notes.push("No lockfile was found for the app; CI installs need one (commit package-lock.json or your package manager's lockfile).");
+  const webOnly = files.every(name => (WEB_WORKFLOW_FILES as readonly string[]).includes(name));
+  if (!layout.manager && !webOnly) result.notes.push("No lockfile was found for the app; CI installs need one (commit package-lock.json or your package manager's lockfile).");
   return result;
 }
