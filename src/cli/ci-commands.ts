@@ -1,17 +1,22 @@
-import { cp, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { commitSubject, keepReports } from "./report-commands.js";
 import { createInterface } from "node:readline/promises";
 import { runPublicCi, runBaselineCi, runCompareCi } from "../ci/pipeline.js";
-import { exportCiReport, publishCiReportComment } from "../report/artifact.js";
+import { exportCiReport, publishCiReportComment, readCiReportInput } from "../report/artifact.js";
 import { collectPlatformReports, deployLocalReports, deployPreview, previewProjectSlug } from "../report/preview-deploy.js";
+import { bundleStaticSite, type StaticSiteReportInput } from "../report/static-site.js";
+import { DEFAULT_PAGES_BRANCH, DEFAULT_PAGES_PATH_PREFIX, publishToGitHubPages } from "../report/github-pages.js";
+import { platformSectionMerge, renderPublicComment, reviewChangeCount, reviewDevice } from "../report/pr-comment-body.js";
+import { upsertStickyComment } from "../report/pr-comment.js";
+import { staticSiteLinks, viewerLinks } from "../report/viewer-links.js";
 import { startLocalReportServer } from "../report/local-report-server.js";
 import { openViewerInBrowser } from "../map/viewer-server.js";
 import { runLocalReview } from "../ci/local-review.js";
 import { publishFailureComment } from "../report/failure-comment.js";
 import { runExploreSetup } from "../config/setup.js";
-import { installCiFiles } from "../ci/workflow-install.js";
+import { WEB_WORKFLOW_FILES, installCiFiles } from "../ci/workflow-install.js";
 import { readRouteEntry } from "../ci/route-entry.js";
 import { buildVerifiedPlan } from "../ci/verified-plan.js";
 import { formatCaptureCheck, formatDoctorReport, referencedSecretNames, runCaptureCheck, runDoctor } from "../ci/doctor.js";
@@ -91,6 +96,119 @@ export async function ciDeploy(): Promise<void> {
 export async function ciPublish(): Promise<void> {
   const platform = platformFlag(), target = targetFlag();
   output({ ok: true, ...await publishCiReportComment({ inputPath: required("input"), artifactUrl: required("artifact-url"), ...(platform ? { platform } : {}), ...(target ? { target } : {}) }) });
+}
+
+async function discoverReportInputPaths(): Promise<string[]> {
+  if (has("input")) return [resolve(required("input"))];
+  const root = resolve(required("inputs"));
+  const found: string[] = [];
+  const targetsDir = join(root, "targets");
+  if (await exists(targetsDir)) {
+    const entries = (await readdir(targetsDir, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+    for (const name of entries) {
+      const candidate = join(targetsDir, name, "report-input.json");
+      if (await exists(candidate)) found.push(candidate);
+    }
+  }
+  if (!found.length) {
+    const entries = (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+    for (const name of entries) {
+      const candidate = join(root, name, "report-input.json");
+      if (await exists(candidate)) found.push(candidate);
+    }
+  }
+  if (!found.length && await exists(join(root, "report-input.json"))) found.push(join(root, "report-input.json"));
+  if (!found.length) {
+    throw new CiError({ code: "REPORT_INPUT_MISSING", stage: "export", message: `No report-input.json found under ${root}.`,
+      nextAction: "Run capture:review before bundling or publishing the static Explore site." });
+  }
+  return found;
+}
+
+/** `ci:bundle-site --inputs DIR --output DIR`: bundle one or more captured reports into a self-contained static Explore Viewer site. */
+export async function ciBundleSite(): Promise<void> {
+  const inputPaths = await discoverReportInputPaths();
+  const tempWork = await mkdtemp(join(tmpdir(), "expo-explore-static-bundle-"));
+  try {
+    const reports: StaticSiteReportInput[] = [];
+    for (const [index, inputPath] of inputPaths.entries()) {
+      const input = await readCiReportInput(inputPath);
+      const exportDir = join(tempWork, `report-${index}`);
+      await exportCiReport({ inputPath, outputPath: exportDir });
+      const target = input.commentState.target ?? input.publicReview.runtime.target;
+      const changes = reviewChangeCount(input.commentState);
+      const device = reviewDevice(input.commentState) ?? input.publicReview.runtime.device;
+      reports.push({
+        platform: input.publicReview.runtime.platform ?? input.commentState.build?.platform ?? "web",
+        ...(target ? { target } : {}),
+        directory: exportDir,
+        ...(changes === undefined ? {} : { changes }),
+        ...(device ? { device } : {}),
+      });
+    }
+    const bundled = await bundleStaticSite({
+      reports,
+      outputDirectory: resolve(required("output")),
+      ...(has("viewer-root") ? { viewerRoot: resolve(required("viewer-root")) } : {}),
+      ...(has("title") ? { title: required("title") } : {}),
+    });
+    output({ ok: true, ...bundled });
+  } finally {
+    await rm(tempWork, { recursive: true, force: true });
+  }
+}
+
+/** `ci:deploy-pages --repo DIR --site DIR --inputs DIR --slug SLUG`: publish a static Explore site to GitHub Pages and update the PR comment. */
+export async function ciDeployPages(): Promise<void> {
+  const inputPaths = await discoverReportInputPaths();
+  const loaded = await Promise.all(inputPaths.map(readCiReportInput));
+  const primary = loaded[0]!;
+  const pr = primary.publicReview.pullRequest;
+  const preview = primary.preview;
+  const branch = flag("branch") ?? preview?.branch ?? DEFAULT_PAGES_BRANCH;
+  const pathPrefix = flag("path-prefix") ?? preview?.pathPrefix ?? DEFAULT_PAGES_PATH_PREFIX;
+  const slug = required("slug");
+  const dryRun = has("dry-run") || preview?.hosting === "static";
+  const published = await publishToGitHubPages({
+    repositoryDir: resolve(required("repo")),
+    siteDirectory: resolve(required("site")),
+    repository: pr.repository,
+    branch,
+    pathPrefix,
+    slug,
+    ...(process.env.GITHUB_TOKEN ? { token: process.env.GITHUB_TOKEN } : {}),
+    dryRun,
+    push: !has("no-push") && !dryRun,
+  });
+  let commentUpdated = false;
+  if (!dryRun && pr.origin !== "compare" && pr.origin !== "local" && process.env.GITHUB_TOKEN?.trim()) {
+    const artifactUrl = flag("artifact-url");
+    for (const item of loaded) {
+      const target = item.commentState.target ?? item.publicReview.runtime.target;
+      const targetId = target?.id;
+      const links = viewerLinks({
+        repository: pr.repository,
+        headSha: pr.head.sha,
+        runId: item.publicReview.runId,
+        runAttempt: item.publicReview.runAttempt,
+        configPath: item.commentState.configPath,
+        ...(artifactUrl ? { artifactUrl } : {}),
+        ...(targetId ? { target: targetId } : {}),
+      });
+      links.preview = staticSiteLinks(published.url, targetId);
+      const state = { ...item.commentState, phase: "ready" as const, links, artifactOnly: false, updatedAt: Date.now() };
+      const body = renderPublicComment(state);
+      await upsertStickyComment({
+        repository: pr.repository,
+        issueNumber: pr.number,
+        body,
+        ...platformSectionMerge(state, targetId),
+        token: process.env.GITHUB_TOKEN,
+      });
+      commentUpdated = true;
+    }
+  }
+  output({ ok: true, ...published, dryRun, commentUpdated });
 }
 
 /** The failure job's comment for a job that died before Explore could post its own: `ci:failure --pr N --head SHA --base SHA [--diagnostics DIR] [--platform P]`. */
@@ -194,7 +312,8 @@ export async function setup(): Promise<void> {
     // An existing config: only add or update the CI files, forwarding every app-test secret it references.
     const config = await readExploreConfig(project);
     const instructions = await readExploreInstructions(project, config);
-    const result = await installCiFiles(project, referencedSecretNames(config, instructions?.text), { force: has("force") });
+    const webOnly = configTargets(config).every(target => target.platform === "web");
+    const result = await installCiFiles(project, referencedSecretNames(config, instructions?.text), { force: has("force"), ...(webOnly ? { workflowFiles: WEB_WORKFLOW_FILES } : {}) });
     if (has("json")) output({ ok: true, workflows: result });
     else {
       for (const file of result.written) console.log(`Wrote ${file}`);

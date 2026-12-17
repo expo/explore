@@ -106,14 +106,14 @@ function targetQuery(target: RunTarget): string {
 function readTarget(value: unknown): RunTarget | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const { id, platform, label } = value as Record<string, unknown>;
-  if (!isTargetId(id) || (platform !== "ios" && platform !== "android")) return undefined;
+  if (!isTargetId(id) || (platform !== "ios" && platform !== "android" && platform !== "web")) return undefined;
   const shown = typeof label === "string" ? listingLabel(label) : "";
   return { id, platform, label: shown || PLATFORM_LABELS[platform] };
 }
 
 function assertTargets(targets: RunTarget[], message: string, nextAction: string): void {
   // At most 8, as a config names: the Worker refuses a longer listing.
-  if (!targets.length || targets.length > 8 || targets.some(target => !isTargetId(target.id) || (target.platform !== "ios" && target.platform !== "android"))
+  if (!targets.length || targets.length > 8 || targets.some(target => !isTargetId(target.id) || (target.platform !== "ios" && target.platform !== "android" && target.platform !== "web"))
     || new Set(targets.map(target => target.id)).size !== targets.length) throw previewError("PREVIEW_REPORTS_INVALID", message, nextAction);
 }
 

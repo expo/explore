@@ -50,7 +50,10 @@ export type RouteEntryReport = {
   unknownExcludedRoutes: string[];
 };
 
-type RouteEntryInput = Pick<ExploreConfig, "navigation" | "app" | "parameters" | "setup"> & { exploration?: Pick<ExploreConfig["exploration"], "exclude"> };
+type RouteEntryInput = Pick<ExploreConfig, "navigation" | "app" | "parameters" | "setup"> & {
+  exploration?: Pick<ExploreConfig["exploration"], "exclude">;
+  web?: Pick<NonNullable<ExploreConfig["web"]>, "routes">;
+};
 
 const LAYOUT_FILE = /(?:^|\/)_layout\.[cm]?[jt]sx?$/;
 
@@ -61,8 +64,9 @@ function expoPattern(logicalPath: string): string {
 }
 
 function missingParameters(route: SourceRoute): string[] {
-  if (route.provider === "expo-router") {
-    return [...(route.path ?? route.route).matchAll(/\[(?:\.\.\.)?([^\]]+)\]/g)].map(match => match[1]!);
+  if (route.provider === "expo-router" || route.provider === "nextjs-app" || route.provider === "nextjs-pages") {
+    const bracketParams = [...(route.path ?? route.route).matchAll(/\[(?:\.\.\.)?([^\]]+)\]/g)].map(match => match[1]!);
+    if (bracketParams.length) return bracketParams;
   }
   return Object.entries(route.pathParameters ?? {})
     .filter(([name, kind]) => kind === "required" && route.parameters?.[name] === undefined).map(([name]) => name);
@@ -93,6 +97,7 @@ export function readSearchParameters(source: string): { names: string[]; opaque:
 }
 
 function linkPath(url: string): string | undefined {
+  if (url.startsWith("/") && !url.startsWith("//")) return url.split(/[?#]/)[0] || "/";
   try {
     const parsed = new URL(url);
     return `/${[parsed.host, ...parsed.pathname.split("/")].filter(Boolean).join("/")}`;
@@ -114,7 +119,7 @@ export function summarizeRouteEntry(routes: readonly SourceRoute[], navigation: 
     for (const key of [route.id, route.logicalPath, pattern, ...(route.provider === "react-navigation" ? [route.route] : [])]) keys.add(key);
     const missing = missingParameters(route);
     const status: RouteEntryStatus = route.kind === "redirect" ? "redirect"
-      : hasConcreteRoutePath(route) && config.app.scheme ? "ready"
+      : hasConcreteRoutePath(route) && (config.app.platform === "web" || config.app.scheme) ? "ready"
       : missing.length ? "needs-parameters" : "no-link";
     const guards = navigation.edges
       .filter(edge => edge.from === route.id && (edge.kind === "redirect" || edge.kind === "replace" && LAYOUT_FILE.test(edge.sourceFile)))
@@ -154,6 +159,7 @@ export function readRouteEntry(project: string, config: RouteEntryInput): RouteE
     ...(config.navigation.entry ? { entry: config.navigation.entry } : {}),
     ...(config.app.scheme ? { scheme: config.app.scheme } : {}),
     ...(config.parameters ? { parameters: config.parameters } : {}),
+    ...(config.web?.routes ? { routes: config.web.routes } : {}),
     platform: config.app.platform,
   });
   return { commit, diagnostics: inventory.diagnostics, ...summarizeRouteEntry(inventory.routes, inventory.navigation, config, files) };
