@@ -35,7 +35,7 @@ function cacheKey(identity: ArtifactIdentity): string | undefined {
   if (identity.target !== undefined && !targetId(identity.target)) return undefined;
   // A target named after its platform keeps the `platform` key reports were saved under before targets.
   url.search = new URLSearchParams({ ...(identity.origin ? { origin: identity.origin } : {}), repo: identity.repo.toLowerCase(), run: identity.run, attempt: identity.attempt,
-    ...(identity.target ? { [identity.target === "ios" || identity.target === "android" ? "platform" : "target"]: identity.target } : {}) }).toString();
+    ...(identity.target ? { [identity.target === "ios" || identity.target === "android" || identity.target === "web" ? "platform" : "target"]: identity.target } : {}) }).toString();
   return url.href;
 }
 

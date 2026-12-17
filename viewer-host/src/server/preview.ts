@@ -23,7 +23,7 @@ export type PreviewEnvironment = {
   EXPLORE_PREVIEW_REPORTS?: string | undefined;
 };
 
-export type PreviewPlatform = "ios" | "android";
+export type PreviewPlatform = "ios" | "android" | "web";
 /** `target` names the report (and its manifest, `targets/<target>.json`); `platform` is the device's. */
 export type PreviewReport = { target: string; platform: PreviewPlatform; label?: string; path: string; changes?: number; device?: string };
 export type PreviewConfig = { token: string; reports: PreviewReport[] };
@@ -35,7 +35,7 @@ export function isPreviewTargetId(value: unknown): value is string {
   return typeof value === "string" && TARGET_ID.test(value) && !["base", "head", "report"].includes(value) && !value.startsWith("install-");
 }
 const REPORT_PATH = /^\/p\/([a-z2-7]{32})\/targets\/(report|[a-z][a-z0-9-]{0,31})\.json$/;
-const PLATFORMS: readonly PreviewPlatform[] = ["ios", "android"];
+const PLATFORMS: readonly PreviewPlatform[] = ["ios", "android", "web"];
 /** As many targets as a config may name. */
 export const MAX_PREVIEW_REPORTS = 8;
 const PLAIN_TEXT = /[\u0000-\u001f\u007f<>[\]]/;
@@ -219,11 +219,11 @@ function agentContext(pageUrl: string, config: PreviewConfig, report: PreviewRep
     // A hosted preview lasts as long as its Expo Hosting deployment; Explore sets no expiry of its own.
     expiresAt: null };
 }
-const PLATFORM_LABELS: Record<PreviewPlatform, string> = { ios: "iOS", android: "Android" };
+const PLATFORM_LABELS: Record<PreviewPlatform, string> = { ios: "iOS", android: "Android", web: "Web" };
 
 /** `platform=<id>` for a target named after its platform (links from before targets), `target=<id>` otherwise. */
 function targetQuery(target: string): string {
-  return `${target === "ios" || target === "android" ? "platform" : "target"}=${target}`;
+  return `${target === "ios" || target === "android" || target === "web" ? "platform" : "target"}=${target}`;
 }
 
 /**

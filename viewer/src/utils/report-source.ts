@@ -1,8 +1,8 @@
 import type { EmbeddedReport } from "../../../src/contracts/standalone-report";
 import {
-  ARTIFACT_LIMITS, ArtifactReportArchive, artifactIdentity, isReportPage, isReportTargetId, openCachedReport, openReportFile, previewAssetUrl,
-  previewManifestUrl, previewReportsUrl, previewToken, reportDownloadUrl, reportFileName, reportTarget, ReportFileError,
-  showArchive, targetQuery, workflowRunUrl, type ArtifactIdentity, type ArtifactLoadProgress, type ReportFileErrorCode,
+  ARTIFACT_LIMITS, ArtifactReportArchive, artifactIdentity, isReportPage, isReportTargetId, isStaticSiteDocument, openCachedReport, openReportFile,
+  previewAssetUrl, previewManifestUrl, previewReportsUrl, previewToken, reportDownloadUrl, reportFileName, reportTarget, ReportFileError,
+  showArchive, staticAssetUrl, staticManifestUrl, staticSiteBaseUrl, targetQuery, workflowRunUrl, type ArtifactIdentity, type ArtifactLoadProgress, type ReportFileErrorCode,
 } from "./artifact-report";
 
 export type ReportSourceStatus = "checking-cache" | "downloading" | "awaiting-file" | "opening" | "ready" | "failed";
@@ -27,7 +27,8 @@ const MAX_MANIFEST_BYTES = ARTIFACT_LIMITS.metadata + 2 * 1024 * 1024;
 /** After the shown report is ready, the deployment's other targets are fetched so a switch needs no download. */
 const PREFETCH_DELAY = 1500;
 
-type PreviewPage = { token: string; target?: string };
+/** The target a hosted preview's or static site's link names; absent for the deployment's default report. */
+type RemotePage = { target?: string };
 
 /**
  * Reports never pass through a server: the report page asks the reviewer for the ZIP GitHub gave them, keeps
@@ -38,8 +39,13 @@ export class ReportSource {
   data: EmbeddedReport | undefined;
   /** The hosted report page (the root, or `/r`) that opens a report ZIP for a linked run or any run. */
   readonly reportPage: boolean;
-  /** A hosted preview's token and linked target; the page downloads its report instead of asking for a file. */
-  private readonly preview?: PreviewPage;
+  /**
+   * A hosted preview or a static site: the linked target, whose report the page downloads instead of asking for a file.
+   * `token` names a hosted preview (`/p/<token>`); `staticBase` the directory a static site's files sit in.
+   */
+  private readonly remote?: RemotePage;
+  private readonly token?: string;
+  private readonly staticBase?: URL;
   private readonly linkIdentity?: ArtifactIdentity;
   private readonly linkError?: string;
   private snapshot: ReportSourceSnapshot;
@@ -65,34 +71,38 @@ export class ReportSource {
 
   constructor(page?: URL) {
     const token = page ? previewToken(page) : undefined;
+    // A static site's page sits at any path (a GitHub Pages subpath, a local folder): its document says what it is.
+    const staticSite = Boolean(page) && !token && isStaticSiteDocument();
     let linkError: string | undefined;
-    if (token) {
+    if (token) this.token = token;
+    else if (staticSite) this.staticBase = staticSiteBaseUrl(page!);
+    if (token || staticSite) {
       try {
         const target = reportTarget(page!);
-        this.preview = { token, ...(target ? { target } : {}) };
+        this.remote = target ? { target } : {};
       } catch (error) { linkError = error instanceof Error ? error.message : "Invalid report link."; }
     }
-    this.reportPage = Boolean(page) && (isReportPage(page!) || Boolean(token));
-    if (this.reportPage && !token) {
+    this.reportPage = Boolean(page) && (isReportPage(page!) || Boolean(token) || staticSite);
+    if (this.reportPage && !token && !staticSite) {
       try { const identity = artifactIdentity(page!); if (identity) this.linkIdentity = identity; }
       catch (error) { linkError = error instanceof Error ? error.message : "Invalid report link."; }
     }
     if (linkError) this.linkError = linkError;
     this.snapshot = {
-      status: !this.reportPage ? "ready" : this.linkError ? "failed" : this.preview ? "downloading" : this.linkIdentity ? "checking-cache" : "awaiting-file",
-      progress: this.preview ? { phase: "downloading" } : { phase: "cache" },
+      status: !this.reportPage ? "ready" : this.linkError ? "failed" : this.remote ? "downloading" : this.linkIdentity ? "checking-cache" : "awaiting-file",
+      progress: this.remote ? { phase: "downloading" } : { phase: "cache" },
       ...(this.linkIdentity ? { identity: this.linkIdentity } : {}),
       ...(this.linkError ? { error: this.linkError, errorCode: "invalid" as const } : {}),
       reportKey: 0,
     };
-    if (this.preview && typeof window !== "undefined") window.addEventListener("popstate", this.onPopState);
+    if (this.remote && typeof window !== "undefined") window.addEventListener("popstate", this.onPopState);
   }
 
   get ready(): boolean { return this.snapshot.status === "ready"; }
   get identity(): ArtifactIdentity | undefined { return this.snapshot.identity; }
   get progress(): ArtifactLoadProgress { return this.snapshot.progress; }
-  /** A wrong file can be replaced by another drop; an invalid link or a hosted preview cannot. */
-  get canRetry(): boolean { return this.reportPage && !this.linkError && !this.preview; }
+  /** A wrong file can be replaced by another drop; an invalid link, a hosted preview, or a static site cannot. */
+  get canRetry(): boolean { return this.reportPage && !this.linkError && !this.token && !this.staticBase; }
   get expectedFileName(): string | undefined { return this.linkIdentity ? reportFileName(this.linkIdentity) : undefined; }
   get downloadUrl(): string | undefined { return this.linkIdentity ? reportDownloadUrl(this.linkIdentity) : undefined; }
   get workflowUrl(): string | undefined { return this.identity ? workflowRunUrl(this.identity) : undefined; }
@@ -117,7 +127,7 @@ export class ReportSource {
 
   /** Reopen the copy this browser kept of the linked report; otherwise wait for the file. */
   load(): Promise<void> {
-    if (this.snapshot.status === "downloading" && this.preview) return this.pending ??= this.show(this.preview.target, this.generation).finally(() => { this.pending = undefined; });
+    if (this.snapshot.status === "downloading" && this.remote) return this.pending ??= this.show(this.remote.target, this.generation).finally(() => { this.pending = undefined; });
     if (this.snapshot.status !== "checking-cache") return Promise.resolve();
     const identity = this.linkIdentity!;
     this.pending ??= openCachedReport(identity, this.progressed).then(archive => {
@@ -131,11 +141,11 @@ export class ReportSource {
   }
 
   /**
-   * Show another target of this hosted preview without leaving the page: the URL changes as a link to it would, and
+   * Show another target of this hosted preview or static site without leaving the page: the URL changes as a link to it would, and
    * a report this page already opened appears at once. False on any other page, which navigates instead.
    */
   switchTarget(target: string, url: string): boolean {
-    if (!this.preview || typeof window === "undefined") return false;
+    if (!this.remote || typeof window === "undefined") return false;
     const from = window.location.href;
     window.history.pushState(null, "", url);
     this.activateTarget(target, from);
@@ -248,13 +258,14 @@ export class ReportSource {
   }
 
   private async fetchTarget(target: string | undefined, onProgress?: (progress: ArtifactLoadProgress) => void): Promise<ArtifactReportArchive> {
-    const { token } = this.preview!;
-    const chunks = await this.download(previewManifestUrl(token, target), onProgress);
+    const { token, staticBase } = this;
+    const url = staticBase ? staticManifestUrl(staticBase, target) : previewManifestUrl(token!, target);
+    const chunks = await this.download(url, onProgress);
     onProgress?.({ phase: "opening" });
     let manifest: unknown;
     try { manifest = JSON.parse(await new Blob(chunks).text()); }
     catch { throw new ReportFileError("invalid", "The hosted report manifest is not valid JSON."); }
-    return ArtifactReportArchive.openManifest(manifest, path => previewAssetUrl(token, path));
+    return ArtifactReportArchive.openManifest(manifest, path => (staticBase ? staticAssetUrl(staticBase, path) : previewAssetUrl(token!, path)));
   }
 
   /** The Worker's answer for this link: the bytes, or why there are none. */
@@ -262,6 +273,7 @@ export class ReportSource {
     let response = await fetch(url, { credentials: "same-origin" });
     // A 503 is the Worker not reading the report this time; the next request usually does.
     if (response.status >= 500) response = await fetch(url, { credentials: "same-origin" });
+    if (response.status === 404 && this.staticBase) throw new ReportFileError("invalid", "This Explore site has no report for this link. Open the site's own link, or download the report from the pull request or workflow run.");
     if (response.status === 404) throw new ReportFileError("invalid", "This preview link is not valid, or its deployment was deleted. Ask for a new review, or download the report from the pull request or workflow run.");
     if (!response.ok || !response.body) throw new ReportFileError("invalid", `The report could not be downloaded (HTTP ${response.status}).`);
     const total = Number(response.headers.get("content-length")) || undefined;
@@ -284,7 +296,7 @@ export class ReportSource {
 
   /** Once the shown report is ready, fetch the deployment's other targets so switching needs no download. */
   private schedulePrefetch(): void {
-    if (this.prefetched || !this.preview || typeof window === "undefined") return;
+    if (this.prefetched || !this.remote || typeof window === "undefined") return;
     this.prefetched = true;
     const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
     if (connection?.saveData) return;
