@@ -413,6 +413,15 @@ export function discoverReactRouterRoutes(
     return undefined;
   };
 
+  const routeExpressions = new Set<ts.Node>();
+  const routeModules = new Set<string>();
+  const isBindingReference = (node: ts.Node): node is ts.Identifier => {
+    if (!ts.isIdentifier(node)) return false;
+    const parent = node.parent;
+    return !(ts.isPropertyAccessExpression(parent) || ts.isPropertyAssignment(parent)
+      || ts.isJsxAttribute(parent) || ts.isMethodDeclaration(parent)) || parent.name !== node;
+  };
+
   /** Collect imported component files referenced by an element / Component / lazy declaration. */
   const collectComponentFiles = (file: string, node: ts.Node | undefined): string[] => {
     if (!node) return [];
@@ -424,30 +433,38 @@ export function discoverReactRouterRoutes(
 
     // An inline screen shares its module with the route table. Follow only its
     // references (including local helpers), keeping the declaring file as the leaf.
-    const inlineFiles = (): string[] => {
+    const referencedFiles = (): string[] => {
+      const leaf = found.at(-1) ?? file;
+      routeModules.add(file);
       const seen = new Set<ts.Node>();
       const visit = (current: ts.Node): void => {
         if (seen.has(current) || ts.isTypeNode(current)) return;
         seen.add(current);
-        if (ts.isIdentifier(current)) {
-          if ((ts.isPropertyAccessExpression(current.parent) || ts.isPropertyAssignment(current.parent)
-            || ts.isJsxAttribute(current.parent)) && current.parent.name === current) return;
+        if (ts.isCallExpression(current) && current.expression.kind === ts.SyntaxKind.ImportKeyword) {
+          const target = current.arguments[0];
+          if (target && ts.isStringLiteralLike(target)) addUnique(resolveModule(file, target.text));
+        }
+        if (isBindingReference(current)) {
           const binding = getModule(file)?.imports.get(current.text);
           if (binding) addUnique(resolveModule(file, binding.module));
           else {
             const local = lookupLocal({ file, node: current }, current.text);
-            if (local) visit(local.node);
+            if (local) {
+              routeExpressions.add(local.node);
+              visit(local.node);
+            }
           }
         }
         ts.forEachChild(current, visit);
       };
+      routeExpressions.add(unwrapped);
       visit(unwrapped);
-      return [...found, file];
+      return [...found.filter(path => path !== leaf), leaf];
     };
 
     if (ts.isIdentifier(unwrapped) || ts.isPropertyAccessExpression(unwrapped)) {
       addUnique(resolveIdentifierComponentFile(file, unwrapped));
-      return found.length ? found : inlineFiles();
+      return referencedFiles();
     }
 
     const lazyTarget = extractLazyImportFile(file, unwrapped);
@@ -486,7 +503,7 @@ export function discoverReactRouterRoutes(
       }
     };
     visitJsx(unwrapped);
-    return found.length ? found : inlineFiles();
+    return referencedFiles();
   };
 
   const getObjectProperties = (input: Ref): Map<string, Ref> => {
@@ -785,8 +802,31 @@ export function discoverReactRouterRoutes(
     visitJsxTrees(mod.ast);
   }
 
+  // A binding can be used both by an inline screen and by the surrounding
+  // application. Keep shell references even when the shared import walk stops
+  // at that same file because it is a registered screen dependency.
+  const shared = new Set<string>();
+  const screenFiles = new Set([...discoveredById.values()].flatMap(route => route.sourceFiles));
+  for (const file of routeModules) {
+    const mod = getModule(file);
+    if (!mod) continue;
+    const visitShell = (node: ts.Node): void => {
+      if (routeExpressions.has(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isTypeNode(node)) return;
+      if (isBindingReference(node)) {
+        const binding = mod.imports.get(node.text);
+        const target = binding && resolveModule(file, binding.module);
+        if (target && screenFiles.has(target)) shared.add(target);
+      }
+      ts.forEachChild(node, visitShell);
+    };
+    visitShell(mod.ast);
+  }
+  const routes = [...discoveredById.values()].sort((a, b) => compare(a.id, b.id));
+  if (shared.size) {
+    for (const route of routes) route.sourceFiles = [...new Set([...route.sourceFiles, ...shared])].sort(compare);
+  }
   return {
-    routes: [...discoveredById.values()].sort((a, b) => compare(a.id, b.id)),
+    routes,
     diagnostics: [...diagnostics].sort(compare),
   };
 }

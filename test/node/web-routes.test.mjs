@@ -887,6 +887,48 @@ test("an inline React Router screen tracks a reused route component without chan
   assert.ok(!home.sourceFiles.includes("src/About.jsx"));
 });
 
+for (const [name, products, element] of [
+  ["a lazy route reused inline", 'const Products = lazy(() => import("./Products"));', "<Home />"],
+  ["a local child in an imported wrapper", 'import Products from "./Products";', "<Frame><Home /></Frame>"],
+]) {
+  test(`React Router follows ${name}`, () => {
+    const baseFiles = new Map([
+      ["index.html", '<script type="module" src="/src/main.jsx"></script>'],
+      ["src/main.jsx", `
+        import { lazy } from "react";
+        import { createBrowserRouter, RouterProvider } from "react-router-dom";
+        import Frame from "/src/Frame.jsx";
+        import About from "./About";
+        import { title } from "./siteConfig";
+        ${products}
+        const Home = () => <main>{title}<Products /></main>;
+        const router = createBrowserRouter([
+          { path: "/", element: ${element} },
+          { path: "/products", Component: Products },
+          { path: "/about", Component: About },
+        ]);
+        export const App = () => <><header>{title}</header><RouterProvider router={router} /></>;
+      `],
+      ["src/Frame.jsx", "export default ({children}) => <div>{children}</div>;"],
+      ["src/Products.jsx", "export default () => <h1>Products</h1>;"],
+      ["src/About.jsx", "export default () => <h1>About</h1>;"],
+      ["src/siteConfig.ts", 'export const title = "Summer";'],
+    ]);
+    for (const [file, source, expected] of [
+      ["src/siteConfig.ts", 'export const title = "Winter";', ["/", "/about", "/products"]],
+      ["src/Products.jsx", "export default () => <h1>Sale</h1>;", ["/", "/products"]],
+      ["src/About.jsx", "export default () => <h1>Team</h1>;", ["/about"]],
+    ]) {
+      const headFiles = new Map(baseFiles).set(file, source);
+      const plan = createSourceCapturePlan({
+        baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
+        changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web",
+      });
+      assert.deepEqual(plan.surfaces.filter(row => row.headCapture).map(row => row.headSurface.path).sort(), expected, file);
+    }
+  });
+}
+
 test("Next.js accepts saved router IDs for parameters and exclusions across a migration", () => {
   const baseFiles = new Map([
     ["package.json", JSON.stringify({ dependencies: { next: "*" } })],
