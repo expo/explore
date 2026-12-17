@@ -333,10 +333,11 @@ test("web CI captures a PR without comment credentials and rejects another PR be
         state: "open", head: { repo: { full_name: "acme/web" }, ref: "feature", sha: process.env.EXPLORE_HEAD_SHA },
         base: { sha: process.env.EXPLORE_BASE_SHA },
       });
-      if (path.endsWith("/pages/builds")) return Response.json({ status: "queued" });
-      if (path.endsWith("/pages/builds/latest")) return Response.json({
-        status: "built", commit: execFileSync("git", ["-C", process.env.REMOTE, "rev-parse", "gh-pages"], { encoding: "utf8" }).trim(),
-      });
+      if (path.endsWith("/pages/builds") && method === "POST") return Response.json({ status: "queued" });
+      if (path.endsWith("/pages/builds") && method === "GET") return Response.json([
+        { status: "building", commit: "0".repeat(40) },
+        { status: "built", commit: execFileSync("git", ["-C", process.env.REMOTE, "rev-parse", "gh-pages"], { encoding: "utf8" }).trim() },
+      ]);
       if (path.endsWith("/issues/23/comments")) return Response.json(method === "GET" ? [] : { id: 1 });
       throw new Error("Unexpected API path " + path);
     };
@@ -353,7 +354,7 @@ test("web CI captures a PR without comment credentials and rejects another PR be
   assert.deepEqual(calls.trim().split("\n").slice(0, 6), [
     "GET /repos/acme/web/pulls/23",
     "POST /repos/acme/web/pages/builds",
-    "GET /repos/acme/web/pages/builds/latest",
+    "GET /repos/acme/web/pages/builds",
     "GET /repos/acme/web/pulls/23",
     "GET /repos/acme/web/issues/23/comments",
     "POST /repos/acme/web/issues/23/comments",

@@ -268,12 +268,12 @@ export async function ciFailure(): Promise<void> {
     ...(has("diagnostics") ? { diagnosticsPath: required("diagnostics") } : {}), ...(platform ? { platform } : {}), ...(target ? { target } : {}) }) });
 }
 
-/** `ci:pr --pr N [--output FILE]`: the live, authorized pull request; its commits go to the step outputs. */
+/** `ci:pr --pr N [--output FILE]`: the live, authorized pull request; its commits and presentation go to the step outputs. */
 export async function ciPullRequest(): Promise<void> {
   const { presentation, author } = await resolvePullRequest({ number: Number(required("pr")),
     ...(has("app-dir") ? { appDirectory: required("app-dir") } : {}), ...(has("config") ? { configPath: required("config") } : {}) });
   if (has("output")) await writeFile(required("output"), JSON.stringify(presentation));
-  await writeStepOutputs(process.env, { pr_number: String(presentation.number), base: presentation.base.sha, head: presentation.head.sha });
+  await writeStepOutputs(process.env, { pr_number: String(presentation.number), base: presentation.base.sha, head: presentation.head.sha, pr: JSON.stringify(presentation) });
   output({ ok: true, pullRequest: presentation, author });
 }
 

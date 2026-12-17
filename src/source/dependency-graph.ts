@@ -243,7 +243,33 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
   };
 
   // The browser entry can differ from the router declaration. Share its styles,
-  // but walking its entire JS graph would pull every sibling page into each route.
+  // but walking its entire JS graph would pull every sibling page into each route
+  // (and incidental dynamic/non-style imports in the entry must not mark the graph unresolved).
+  const entryStylesheets = (path: string): string[] => {
+    if (!/\.[cm]?[jt]sx?$/.test(path)) return [];
+    const source = files.get(path);
+    if (source === undefined) return [];
+    const ast = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+    const styles: string[] = [];
+    const collect = (node: ts.Expression | undefined) => {
+      if (!node || !ts.isStringLiteralLike(node)) return;
+      const resolved = resolveModule(path, node.text);
+      if (resolved && STYLESHEET.test(resolved)) styles.push(resolved);
+    };
+    const visit = (node: ts.Node): void => {
+      if (ts.isImportDeclaration(node)) {
+        if (!node.importClause?.isTypeOnly) collect(node.moduleSpecifier);
+      } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+        if (!node.isTypeOnly) collect(node.moduleSpecifier);
+      } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+        || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
+        collect(node.arguments[0]);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(ast);
+    return styles;
+  };
   const reactRouterStyles = new Set<string>();
   if (routes.some(route => route.provider === "react-router")) {
     const assets = ["index.html", "index.htm", "public/index.html", "public/index.htm"]
@@ -254,7 +280,7 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
         if (/^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(path)) scripts.push(path);
       }
     }
-    for (const path of [...assets, ...scripts.flatMap(imports)]) {
+    for (const path of [...assets, ...scripts.flatMap(entryStylesheets)]) {
       if (STYLESHEET.test(path)) reactRouterStyles.add(path);
     }
   }

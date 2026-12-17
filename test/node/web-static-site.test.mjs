@@ -616,19 +616,38 @@ test("Pages publication binds every viewport to the resolved PR and current work
   assert.throws(() => assertPagesRun([review], "pr-24", env), { code: "REPORT_RUN_MISMATCH" });
 });
 
-test("Pages explicitly builds the pushed revision and waits past stale or pending builds", async () => {
+test("Pages explicitly builds the pushed revision and finds it in build history even after newer builds", async () => {
   const calls = [];
-  const builds = [{ status: "queued" }, { status: "built", commit: "old" }, { status: "building", commit: "new" }, { status: "built", commit: "new" }];
+  const responses = [
+    { status: "queued" },
+    [{ status: "built", commit: "old" }],
+    [{ status: "building", commit: "new" }, { status: "built", commit: "old" }],
+    [{ status: "built", commit: "new" }, { status: "built", commit: "old" }],
+  ];
   const transport = async (url, options) => {
     calls.push([options.method, url]);
     assert.equal(options.redirect, "error");
-    return Response.json(builds.shift());
+    return Response.json(responses.shift());
   };
   await buildPagesRevision("acme/web", "new", "test", transport, async () => {});
   assert.deepEqual(calls[0], ["POST", "https://api.github.com/repos/acme/web/pages/builds"]);
   assert.equal(calls.length, 4);
-  for (const call of calls.slice(1)) assert.deepEqual(call, ["GET", "https://api.github.com/repos/acme/web/pages/builds/latest"]);
+  for (const call of calls.slice(1)) assert.deepEqual(call, ["GET", "https://api.github.com/repos/acme/web/pages/builds?per_page=30"]);
+
+  // A newer build on the Pages branch does not hide our already-built commit.
+  const newerResponses = [
+    { status: "queued" },
+    [{ status: "building", commit: "newer" }, { status: "built", commit: "new" }, { status: "built", commit: "old" }],
+  ];
+  await buildPagesRevision("acme/web", "new", "test", async () => Response.json(newerResponses.shift()), async () => {});
+
   await assert.rejects(buildPagesRevision("acme/web", "new", "test", async () => new Response(null, { status: 403 })), /403/);
-  await assert.rejects(buildPagesRevision("acme/web", "new", "test", async () => Response.json({ status: "errored", commit: "new" })), /failed to build/);
-  await assert.rejects(buildPagesRevision("acme/web", "new", "test", async () => Response.json({ status: "built", commit: "old" }), async () => {}), /did not confirm/);
+  await assert.rejects(
+    buildPagesRevision("acme/web", "new", "test", async (_url, options) => Response.json(options.method === "POST" ? { status: "queued" } : [{ status: "errored", commit: "new" }])),
+    /failed to build/,
+  );
+  await assert.rejects(
+    buildPagesRevision("acme/web", "new", "test", async (_url, options) => Response.json(options.method === "POST" ? { status: "queued" } : [{ status: "built", commit: "old" }]), async () => {}),
+    /did not confirm/,
+  );
 });

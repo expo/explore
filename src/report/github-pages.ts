@@ -28,23 +28,25 @@ export function assertPagesRun(reviews: PublicReview[], slug: string, env: NodeJ
   }
 }
 
-/** Automatic-token pushes do not trigger Pages. Request a build and wait for this exact revision. */
+/** Automatic-token pushes do not trigger Pages. Request a build and wait for this exact revision in build history. */
 export async function buildPagesRevision(repository: string, commit: string, token: string,
   transport: typeof fetch = fetch, wait: (ms: number) => Promise<void> = delay): Promise<void> {
   const builds = `https://api.github.com/repos/${repository}/pages/builds`;
-  const request = async (method: "POST" | "GET") => {
-    const response = await transport(method === "POST" ? builds : `${builds}/latest`, {
+  const request = async <T>(method: "POST" | "GET", url = builds): Promise<T> => {
+    const response = await transport(url, {
       method, headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
       redirect: "error", signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) throw new Error(`GitHub Pages build request failed (${response.status}). Check the Pages branch source and pages: write permission.`);
-    return response.json() as Promise<{ commit?: string; status?: string }>;
+    return response.json() as Promise<T>;
   };
   await request("POST");
   for (let attempt = 0; attempt < 60; attempt++) {
     if (attempt) await wait(5000);
-    const build = await request("GET");
-    if (build.commit !== commit) continue;
+    const history = await request<Array<{ commit?: string; status?: string }> | { commit?: string; status?: string }>("GET", `${builds}?per_page=30`);
+    const records = Array.isArray(history) ? history : [history];
+    const build = records.find(entry => entry?.commit === commit);
+    if (!build) continue;
     if (build.status === "built") return;
     if (build.status === "errored") throw new Error(`GitHub Pages failed to build ${commit}.`);
   }

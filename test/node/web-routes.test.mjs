@@ -308,6 +308,51 @@ test("React Router follows entry CSS imports without sharing leaf styles across 
   }
 });
 
+test("React Router entry stylesheet scan ignores computed non-style imports so leaf edits stay scoped", () => {
+  const baseFiles = new Map([
+    ["index.html", '<script type="module" src="/src/main.tsx"></script>'],
+    ["src/main.tsx", 'import "./site.css"; const locale = "en"; void import(`./locales/${locale}.js`); import "./router";'],
+    ["src/site.css", "body { color: blue; }"],
+    ["src/router.tsx", `
+      import { createBrowserRouter } from "react-router-dom";
+      import Home from "./Home";
+      import About from "./About";
+      export const router = createBrowserRouter([{ path: "/", Component: Home }, { path: "/about", Component: About }]);
+    `],
+    ["src/Home.tsx", "export default () => <h1>Home</h1>;"],
+    ["src/About.tsx", "export default () => <h1>About</h1>;"],
+  ]);
+
+  // Editing only About.tsx must NOT mark the graph unresolved or capture / (Home).
+  const aboutHead = new Map(baseFiles);
+  aboutHead.set("src/About.tsx", "export default () => <h1>About Us</h1>;");
+  const aboutPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles,
+    headFiles: aboutHead,
+    changedFiles: diffSnapshots(baseFiles, aboutHead),
+    platform: "web",
+  });
+  assert.equal(aboutPlan.conservative, false);
+  assert.deepEqual(aboutPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path), ["/about"]);
+  assert.equal(aboutPlan.surfaces.find((s) => s.headSurface.path === "/").status, "unchanged");
+
+  // Editing shared site.css imported by src/main.tsx STILL marks both routes modified.
+  const cssHead = new Map(baseFiles);
+  cssHead.set("src/site.css", "body { color: green; }");
+  const cssPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles,
+    headFiles: cssHead,
+    changedFiles: diffSnapshots(baseFiles, cssHead),
+    platform: "web",
+  });
+  assert.equal(cssPlan.conservative, false);
+  assert.deepEqual(cssPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), ["/", "/about"]);
+});
+
 test("React Router extracts JSX <Routes><Route> trees with nested layouts and createRoutesFromElements", () => {
   const files = new Map([
     ["package.json", JSON.stringify({ dependencies: { "react-router": "7.0.0" } })],

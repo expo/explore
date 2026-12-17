@@ -46,14 +46,20 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.doesNotMatch(JSON.stringify(review.jobs.report), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
   // Web review needs neither EXPO_TOKEN, ffmpeg, nor LLM model secrets, and bundles its static site inside the isolated publish job.
   assert.doesNotMatch(webReviewSource, /EXPO_TOKEN|ffmpeg|OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_WORKSPACE_ID/);
-  assert.deepEqual(webReview.jobs.capture.permissions, { contents: "read", "pull-requests": "read" });
-  assert.equal(webReview.jobs.capture.steps.find(step => step.id === "capture").env.GITHUB_TOKEN, undefined);
+  assert.equal(webReview.jobs.resolve.outputs.pr, "${{ steps.pr.outputs.pr }}");
+  assert.deepEqual(webReview.jobs.capture.permissions, { contents: "read" });
+  assert.doesNotMatch(JSON.stringify(webReview.jobs.capture), /ci:pr|GITHUB_TOKEN|ci:bundle-site|npx --yes playwright/);
+  const webCheckouts = webReview.jobs.capture.steps.filter(step => step.uses?.startsWith("actions/checkout@"));
+  assert.deepEqual(webCheckouts.map(step => step.with.ref), ["${{ needs.resolve.outputs.base }}", "${{ needs.resolve.outputs.head }}"]);
+  const webCaptureStep = webReview.jobs.capture.steps.find(step => step.id === "capture");
+  assert.equal(webCaptureStep.env.GITHUB_TOKEN, undefined);
+  assert.equal(webCaptureStep.env.PULL_REQUEST, "${{ needs.resolve.outputs.pr }}");
+  assert.match(webCaptureStep.run, /printf '%s' "\$PULL_REQUEST" > "\$RUNNER_TEMP\/explore-pr\.json"/);
   assert.equal(webReview.jobs.publish.permissions.pages, "write");
   assert.equal(webReview.jobs.publish.permissions.contents, "write");
   assert.equal(webReview.jobs.publish.permissions["pull-requests"], "write");
   assert.equal(webReview.jobs.publish.concurrency.group, "explore-web-pages-publish");
   assert.equal(webReview.jobs.publish.concurrency["cancel-in-progress"], false);
-  assert.doesNotMatch(JSON.stringify(webReview.jobs.capture), /ci:bundle-site|npx --yes playwright/);
   assert.match(JSON.stringify(webReview.jobs.capture), /playwright-core\/cli\.js/);
   assert.match(JSON.stringify(webReview.jobs.publish), /ci:bundle-site/);
   const publishStep = webReview.jobs.publish.steps.find(step => step.run?.includes("ci:deploy-pages"));
