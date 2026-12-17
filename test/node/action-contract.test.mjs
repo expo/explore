@@ -51,10 +51,13 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.doesNotMatch(JSON.stringify(webReview.jobs.capture), /ci:pr|GITHUB_TOKEN|ci:bundle-site|npx --yes playwright/);
   const webCheckouts = webReview.jobs.capture.steps.filter(step => step.uses?.startsWith("actions/checkout@"));
   assert.deepEqual(webCheckouts.map(step => step.with.ref), ["${{ needs.resolve.outputs.base }}", "${{ needs.resolve.outputs.head }}"]);
+  const webPrStep = webReview.jobs.capture.steps.find(step => step.name === "Write resolved pull request metadata");
+  assert.ok(webPrStep, "capture job must write resolved PR metadata in its own step");
+  assert.equal(webPrStep.env.PULL_REQUEST, "${{ needs.resolve.outputs.pr }}");
+  assert.match(webPrStep.run, /printf '%s' "\$PULL_REQUEST" > "\$RUNNER_TEMP\/explore-pr\.json"/);
   const webCaptureStep = webReview.jobs.capture.steps.find(step => step.id === "capture");
   assert.equal(webCaptureStep.env.GITHUB_TOKEN, undefined);
-  assert.equal(webCaptureStep.env.PULL_REQUEST, "${{ needs.resolve.outputs.pr }}");
-  assert.match(webCaptureStep.run, /printf '%s' "\$PULL_REQUEST" > "\$RUNNER_TEMP\/explore-pr\.json"/);
+  assert.equal(webCaptureStep.env.PULL_REQUEST, undefined);
   assert.equal(webReview.jobs.publish.permissions.pages, "write");
   assert.equal(webReview.jobs.publish.permissions.contents, "write");
   assert.equal(webReview.jobs.publish.permissions["pull-requests"], "write");

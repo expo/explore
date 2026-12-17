@@ -98,16 +98,19 @@ jobs:
           if [[ -f "app-head/$APP_INSTALL_DIR/package.json" ]]; then
             npm ci --ignore-scripts --prefix "app-head/$APP_INSTALL_DIR"
           fi
+      - name: Write resolved pull request metadata
+        env:
+          PULL_REQUEST: ${{ needs.resolve.outputs.pr }}
+        shell: bash
+        run: printf '%s' "$PULL_REQUEST" > "$RUNNER_TEMP/explore-pr.json"
       - name: Capture web review
         id: capture
         env:
           CI: "true"
-          PULL_REQUEST: ${{ needs.resolve.outputs.pr }}
           # App-test secrets: one NAME: line per {{secret:NAME}} input in .expo-explore (expo-explore setup adds them).
         shell: bash
         run: |
           set -euo pipefail
-          printf '%s' "$PULL_REQUEST" > "$RUNNER_TEMP/explore-pr.json"
           node "$TOOLS/dist/cli.js" capture:review \
             --platform web \
             --base-project "$GITHUB_WORKSPACE/app-base/$APP_PROJECT_DIR" \

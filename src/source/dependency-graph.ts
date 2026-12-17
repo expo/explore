@@ -242,35 +242,74 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     return dependencies;
   };
 
-  // The browser entry can differ from the router declaration. Share its styles,
-  // but walking its entire JS graph would pull every sibling page into each route
-  // (and incidental dynamic/non-style imports in the entry must not mark the graph unresolved).
-  const entryStylesheets = (path: string): string[] => {
+  // The browser entry can differ from the router declaration. Share its styles and bounded
+  // relative computed imports (e.g. `./locales/${locale}.js`), while preserving conservative
+  // capture for unbounded dynamic imports without pulling sibling routes from `./router`.
+  const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const boundedTemplateMatches = (importer: string, node: ts.Expression): string[] | undefined => {
+    if (!ts.isTemplateExpression(node)) return undefined;
+    const head = node.head.text.split(/[?#]/)[0]!;
+    if (!head.startsWith("./") && !head.startsWith("../")) return undefined;
+    const lastSlash = head.lastIndexOf("/");
+    const rawDir = head.slice(0, lastSlash + 1);
+    const filePrefix = head.slice(lastSlash + 1);
+    const resolvedDir = posix.normalize(posix.join(posix.dirname(importer), rawDir));
+    if (resolvedDir === ".." || resolvedDir.startsWith("../")) return undefined;
+    const importerDir = posix.dirname(importer);
+    // Require either a deeper subdirectory (e.g. `./locales/`) or a non-empty filename prefix (e.g. `./locale-`).
+    const normalizedDir = resolvedDir === "." ? "" : `${resolvedDir.replace(/\/+$/, "")}/`;
+    const normalizedImporterDir = importerDir === "." ? "" : `${importerDir.replace(/\/+$/, "")}/`;
+    if (normalizedDir === normalizedImporterDir && !filePrefix) return undefined;
+    const tails = node.templateSpans.map(span => span.literal.text.split(/[?#]/)[0]!);
+    const lastTail = tails.at(-1) ?? "";
+    const middlePattern = tails.slice(0, -1).map(part => `.+${escapeRegExp(part)}`).join("");
+    const suffixPattern = /\.[cm]?jsx?$/i.test(lastTail)
+      ? `${escapeRegExp(lastTail.replace(/\.[cm]?jsx?$/i, ""))}\\.[cm]?[jt]sx?`
+      : lastTail
+        ? escapeRegExp(lastTail)
+        : "(?:\\.[cm]?[jt]sx?|\\.json|\\.css|\\.scss)?";
+    const pattern = new RegExp(`^${escapeRegExp(normalizedDir + filePrefix)}${middlePattern}.+${suffixPattern}$`, "i");
+    return [...files.keys()].filter(candidate => !/(?:^|\/)surfaces?\.json$/.test(candidate) && pattern.test(candidate)).sort();
+  };
+  const entrySharedDependencies = (path: string): string[] => {
     if (!/\.[cm]?[jt]sx?$/.test(path)) return [];
     const source = files.get(path);
     if (source === undefined) return [];
     const ast = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
-    const styles: string[] = [];
-    const collect = (node: ts.Expression | undefined) => {
+    const shared: string[] = [];
+    const collectStaticStyle = (node: ts.Expression | undefined) => {
       if (!node || !ts.isStringLiteralLike(node)) return;
       const resolved = resolveModule(path, node.text);
-      if (resolved && STYLESHEET.test(resolved)) styles.push(resolved);
+      if (resolved && STYLESHEET.test(resolved)) shared.push(resolved);
+    };
+    const collectDynamic = (node: ts.Expression | undefined) => {
+      if (!node) {
+        unresolved.add(`Dynamic runtime import: ${path}`);
+        return;
+      }
+      if (ts.isStringLiteralLike(node)) {
+        collectStaticStyle(node);
+        return;
+      }
+      const bounded = boundedTemplateMatches(path, node);
+      if (bounded !== undefined) shared.push(...bounded);
+      else unresolved.add(`Dynamic runtime import: ${path}`);
     };
     const visit = (node: ts.Node): void => {
       if (ts.isImportDeclaration(node)) {
-        if (!node.importClause?.isTypeOnly) collect(node.moduleSpecifier);
+        if (!node.importClause?.isTypeOnly) collectStaticStyle(node.moduleSpecifier);
       } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-        if (!node.isTypeOnly) collect(node.moduleSpecifier);
+        if (!node.isTypeOnly) collectStaticStyle(node.moduleSpecifier);
       } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
         || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
-        collect(node.arguments[0]);
+        collectDynamic(node.arguments[0]);
       }
       ts.forEachChild(node, visit);
     };
     visit(ast);
-    return styles;
+    return shared;
   };
-  const reactRouterStyles = new Set<string>();
+  const reactRouterShared = new Set<string>();
   if (routes.some(route => route.provider === "react-router")) {
     const assets = ["index.html", "index.htm", "public/index.html", "public/index.htm"]
       .filter(path => files.has(path)).flatMap(path => htmlDependencies(path, true));
@@ -280,8 +319,11 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
         if (/^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(path)) scripts.push(path);
       }
     }
-    for (const path of [...assets, ...scripts.flatMap(entryStylesheets)]) {
-      if (STYLESHEET.test(path)) reactRouterStyles.add(path);
+    for (const path of assets) {
+      if (STYLESHEET.test(path)) reactRouterShared.add(path);
+    }
+    for (const path of scripts.flatMap(entrySharedDependencies)) {
+      reactRouterShared.add(path);
     }
   }
 
@@ -289,7 +331,7 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     routes: routes.map((surface) => {
       const visited = new Set<string>();
       const pending = [surface.routeFile, ...surface.sourceFiles];
-      if (surface.provider === "react-router") pending.push(...reactRouterStyles);
+      if (surface.provider === "react-router") pending.push(...reactRouterShared);
       let directory = posix.dirname(surface.routeFile);
       while (directory !== "." && directory !== "/") {
         const suffixes = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""].flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`));

@@ -481,11 +481,15 @@ test("renderWorkflow supports lockfile-free web repos and package managers on ex
     }
   }
 
-  // Verify pnpm and bun rendering on the web workflow too.
-  const pnpmLayout = { projectDir: "apps/web", installDir: ".", manager: "pnpm", secretNames: ["TEST_TOKEN"] };
+  // Verify pnpm and bun rendering on the web workflow too, including a setup secret named PULL_REQUEST.
+  const pnpmLayout = { projectDir: "apps/web", installDir: ".", manager: "pnpm", secretNames: ["TEST_TOKEN", "PULL_REQUEST"] };
   const renderedPnpm = renderWorkflow(template, pnpmLayout);
   assert.match(renderedPnpm, /pnpm install --frozen-lockfile --ignore-scripts/);
   assert.match(renderedPnpm, /TEST_TOKEN: \$\{\{ secrets\.TEST_TOKEN \}\}/);
+  assert.match(renderedPnpm, /PULL_REQUEST: \$\{\{ secrets\.PULL_REQUEST \}\}/);
+  const parsedPnpm = parse(renderedPnpm);
+  assert.equal(parsedPnpm.jobs.capture.steps.find(step => step.id === "capture").env.PULL_REQUEST, "${{ secrets.PULL_REQUEST }}");
+  assert.equal(parsedPnpm.jobs.capture.steps.find(step => step.name === "Write resolved pull request metadata").env.PULL_REQUEST, "${{ needs.resolve.outputs.pr }}");
   assert.deepEqual(workflowIssues("explore-web-review.yml", renderedPnpm, pnpmLayout), []);
 });
 

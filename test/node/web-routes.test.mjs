@@ -308,11 +308,13 @@ test("React Router follows entry CSS imports without sharing leaf styles across 
   }
 });
 
-test("React Router entry stylesheet scan ignores computed non-style imports so leaf edits stay scoped", () => {
+test("React Router entry scan tracks bounded computed imports and shared styles while keeping leaf edits scoped", () => {
   const baseFiles = new Map([
     ["index.html", '<script type="module" src="/src/main.tsx"></script>'],
     ["src/main.tsx", 'import "./site.css"; const locale = "en"; void import(`./locales/${locale}.js`); import "./router";'],
     ["src/site.css", "body { color: blue; }"],
+    ["src/locales/en.js", 'export default { title: "Hello" };'],
+    ["src/locales/ko.js", 'export default { title: "안녕하세요" };'],
     ["src/router.tsx", `
       import { createBrowserRouter } from "react-router-dom";
       import Home from "./Home";
@@ -323,7 +325,7 @@ test("React Router entry stylesheet scan ignores computed non-style imports so l
     ["src/About.tsx", "export default () => <h1>About</h1>;"],
   ]);
 
-  // Editing only About.tsx must NOT mark the graph unresolved or capture / (Home).
+  // 1. Editing only About.tsx stays scoped to /about (does not widen to /).
   const aboutHead = new Map(baseFiles);
   aboutHead.set("src/About.tsx", "export default () => <h1>About Us</h1>;");
   const aboutPlan = createSourceCapturePlan({
@@ -338,7 +340,21 @@ test("React Router entry stylesheet scan ignores computed non-style imports so l
   assert.deepEqual(aboutPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path), ["/about"]);
   assert.equal(aboutPlan.surfaces.find((s) => s.headSurface.path === "/").status, "unchanged");
 
-  // Editing shared site.css imported by src/main.tsx STILL marks both routes modified.
+  // 2. Editing a bounded locale module imported by src/main.tsx marks ALL routes modified.
+  const localeHead = new Map(baseFiles);
+  localeHead.set("src/locales/en.js", 'export default { title: "Welcome" };');
+  const localePlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles,
+    headFiles: localeHead,
+    changedFiles: diffSnapshots(baseFiles, localeHead),
+    platform: "web",
+  });
+  assert.equal(localePlan.conservative, false);
+  assert.deepEqual(localePlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), ["/", "/about"]);
+
+  // 3. Editing shared site.css imported by src/main.tsx STILL marks both routes modified.
   const cssHead = new Map(baseFiles);
   cssHead.set("src/site.css", "body { color: green; }");
   const cssPlan = createSourceCapturePlan({
@@ -351,6 +367,22 @@ test("React Router entry stylesheet scan ignores computed non-style imports so l
   });
   assert.equal(cssPlan.conservative, false);
   assert.deepEqual(cssPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), ["/", "/about"]);
+
+  // 4. An unbounded dynamic import in the entry still triggers conservative capture for safety.
+  const unboundedBase = new Map(baseFiles);
+  unboundedBase.set("src/main.tsx", 'import "./site.css"; void import(window.__LOCALE_URL__); import "./router";');
+  const unboundedHead = new Map(unboundedBase);
+  unboundedHead.set("src/locales/en.js", 'export default { title: "Changed" };');
+  const unboundedPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: unboundedBase,
+    headFiles: unboundedHead,
+    changedFiles: diffSnapshots(unboundedBase, unboundedHead),
+    platform: "web",
+  });
+  assert.equal(unboundedPlan.conservative, true);
+  assert.deepEqual(unboundedPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), ["/", "/about"]);
 });
 
 test("React Router extracts JSX <Routes><Route> trees with nested layouts and createRoutesFromElements", () => {
