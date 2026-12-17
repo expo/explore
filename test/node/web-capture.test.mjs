@@ -9,8 +9,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Ajv2020 } from "ajv/dist/2020.js";
 
-import { parseExploreConfig } from "../../dist/config/explore-config.js";
-import { detectWebFramework, webAppEnvironment } from "../../dist/capture/web/build.js";
+import { parseExploreConfig, resolveTargetConfig, webViewportTargets } from "../../dist/config/explore-config.js";
+import { detectWebFramework, prepareWebApp, webAppEnvironment } from "../../dist/capture/web/build.js";
 import { runWebCapture } from "../../dist/capture/web/execute.js";
 import { startCommandWebServer, startStaticWebServer } from "../../dist/capture/web/server.js";
 import { runWebSetupActions } from "../../dist/capture/web/snapshot.js";
@@ -833,4 +833,88 @@ setup:
   );
   // Sanity check hash helper imported cleanly.
   assert.equal(createHash("sha256").update("ok").digest("hex").length, 64);
+});
+
+test("prepareWebApp blocks escaping symlink staticDir, webViewportTargets preserves explicit target IDs, and protocol-relative links stay on loopback", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "explore-web-security-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+
+  // 1. Escaping symlink for web.staticDir must fail with WEB_STATIC_DIR_INVALID.
+  const outsideDir = join(work, "outside-secret");
+  const appDir = join(work, "app");
+  await mkdir(outsideDir, { recursive: true });
+  await mkdir(appDir, { recursive: true });
+  await writeFile(join(outsideDir, "index.html"), "<h1>Secret</h1>");
+  await symlink(outsideDir, join(appDir, "dist"));
+
+  const symlinkConfig = parseExploreConfig(`
+app:
+  platform: web
+web:
+  framework: static-html
+  staticDir: dist
+`);
+  await assert.rejects(
+    prepareWebApp({ project: appDir, web: symlinkConfig.web, workDir: join(work, "work"), environment: process.env }),
+    (error) => error?.code === "WEB_STATIC_DIR_INVALID",
+  );
+
+  // 2. Explicit named web targets preserve their exact IDs without web- prefix corruption or 32-char overflow.
+  const longId = "marketing-landing-desktop-wide";
+  assert.equal(longId.length, 30);
+  const multiTargetConfig = parseExploreConfig(`
+app:
+  platform: web
+targets:
+  desktop:
+    platform: web
+    viewport:
+      width: 1440
+      height: 900
+  ${longId}:
+    platform: web
+    viewport:
+      width: 1920
+      height: 1080
+`);
+  const resolvedDesktop = resolveTargetConfig(multiTargetConfig, { target: "desktop" });
+  const resolvedLong = resolveTargetConfig(multiTargetConfig, { target: longId });
+  assert.deepEqual(webViewportTargets(resolvedDesktop).map((entry) => entry.id), ["desktop"]);
+  assert.deepEqual(webViewportTargets(resolvedLong).map((entry) => entry.id), [longId]);
+
+  // 3. Protocol-relative route link `//evil.example/x` is normalized onto local loopback and never leaves 127.0.0.1.
+  const safeApp = join(work, "safe-app");
+  await mkdir(safeApp, { recursive: true });
+  await writeFile(join(safeApp, "index.html"), "<!doctype html><h1>Safe</h1>");
+  const safeConfig = parseExploreConfig(`
+app:
+  platform: web
+web:
+  framework: static-html
+  staticDir: "."
+  viewports:
+    desktop:
+      width: 1024
+      height: 768
+capture:
+  appearance:
+    - light
+`);
+  const result = await runWebCapture({
+    project: safeApp,
+    commit: HEAD_SHA,
+    config: safeConfig,
+    surfaces: [
+      { id: "home", pattern: "/", link: "/", title: "Home" },
+      { id: "proto-rel", pattern: "//evil.example/leak", link: "//evil.example/leak", title: "ProtoRel" },
+    ],
+    outputDirectory: join(work, "proto-out"),
+    samplesPerSurface: 1,
+  });
+  const bundle = await readCaptureBundle(result.targets[0].outputDirectory);
+  assert.equal(bundle.outcomes.home.status, "captured");
+  // The normalized loopback path /evil.example/leak returns 404 from local static server (WEB_HTTP_ERROR),
+  // proving Playwright never navigated to https://evil.example.
+  assert.equal(bundle.outcomes["proto-rel"].status, "failed");
+  assert.equal(bundle.outcomes["proto-rel"].error?.code, "WEB_HTTP_ERROR");
 });

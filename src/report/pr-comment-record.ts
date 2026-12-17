@@ -210,7 +210,7 @@ const isString = (value: unknown, maximum = 4000): value is string => typeof val
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const isTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
 const isPhase = (value: unknown): value is RecordPhase => value === "pending" || value === "capturing" || value === "ready" || value === "failed";
-const isPlatform = (value: unknown): value is CommentPlatform => value === "ios" || value === "android";
+const isPlatform = (value: unknown): value is CommentPlatform => value === "ios" || value === "android" || value === "web";
 const isLabel = (value: unknown): value is string => isString(value, 80) && value.trim().length > 0;
 const isOrder = (value: unknown): value is number => isCount(value) && value < MAX_COMMENT_TARGETS;
 const isSide = (value: unknown): value is "base" | "head" => value === "base" || value === "head";

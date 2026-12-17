@@ -95,6 +95,7 @@ function validateBranch(branch: string): string {
     typeof branch !== "string"
     || CONTROL_CHARS.test(branch)
     || !SAFE_BRANCH.test(branch)
+    || /^(main|master)$/i.test(branch)
     || branch.includes("..")
     || branch.includes("//")
     || branch.includes("@{")
@@ -129,12 +130,20 @@ function redact(text: string, secrets: readonly (string | undefined)[]): string 
   return out;
 }
 
-function authConfigArgs(remoteUrl: string, token: string | undefined): { args: string[]; secrets: string[] } {
-  if (!token) return { args: [], secrets: [] };
+function authConfigEnv(remoteUrl: string, token: string | undefined): { env: NodeJS.ProcessEnv; secrets: string[] } {
+  if (!token) return { env: {}, secrets: [] };
   const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
   const secrets = [token, basic];
-  if (!/^https?:\/\//i.test(remoteUrl)) return { args: [], secrets };
-  return { args: ["-c", `http.extraheader=AUTHORIZATION: basic ${basic}`], secrets };
+  if (!/^https?:\/\//i.test(remoteUrl)) return { env: {}, secrets };
+  // Pass auth header via Git config environment variables instead of argv so ps/proc cannot inspect the token.
+  return {
+    env: {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "http.extraheader",
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+    },
+    secrets,
+  };
 }
 
 function runGit(
@@ -221,26 +230,42 @@ async function preparePagesWorkdir(
   repositoryDir: string,
   branch: string,
   token: string | undefined,
-): Promise<{ workDir: string; remoteUrl: string; authArgs: string[]; secrets: string[]; remoteExists: boolean }> {
+  dryRun = false,
+): Promise<{ workDir: string; remoteUrl: string; authEnv: NodeJS.ProcessEnv; secrets: string[]; remoteExists: boolean }> {
+  const currentBranch = runGit(repositoryDir, ["symbolic-ref", "--quiet", "--short", "HEAD"], { allowFailure: true }).stdout.trim();
+  if (currentBranch && currentBranch === branch) {
+    throw new Error(`Refusing to publish GitHub Pages onto the repository's active branch "${branch}"`);
+  }
+  const workDir = await realpath(await mkdtemp(join(tmpdir(), "explore-gh-pages-")));
+  if (dryRun) {
+    try {
+      runGit(workDir, ["init", "-q"]);
+      runGit(workDir, ["checkout", "-q", "--orphan", branch]);
+      return { workDir, remoteUrl: "", authEnv: {}, secrets: [], remoteExists: false };
+    } catch (error) {
+      await rm(workDir, { recursive: true, force: true });
+      throw error;
+    }
+  }
   const originLookup = runGit(repositoryDir, ["remote", "get-url", "origin"], { allowFailure: true });
   const remoteUrl = originLookup.stdout.trim();
   if (originLookup.status !== 0 || !remoteUrl) {
+    await rm(workDir, { recursive: true, force: true });
     throw new Error(`Git repository at ${repositoryDir} does not have an "origin" remote`);
   }
-  const { args: authArgs, secrets } = authConfigArgs(remoteUrl, token);
-  const workDir = await realpath(await mkdtemp(join(tmpdir(), "explore-gh-pages-")));
+  const { env: authEnv, secrets } = authConfigEnv(remoteUrl, token);
   try {
     runGit(workDir, ["init", "-q"], { secrets });
     runGit(workDir, ["remote", "add", "origin", remoteUrl], { secrets });
-    const lsRemote = runGit(workDir, [...authArgs, "ls-remote", "--heads", "origin", `refs/heads/${branch}`], { secrets });
+    const lsRemote = runGit(workDir, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], { secrets, env: authEnv });
     const remoteExists = lsRemote.stdout.trim().length > 0;
     if (remoteExists) {
-      runGit(workDir, [...authArgs, "fetch", "--depth=1", "origin", `refs/heads/${branch}:refs/remotes/origin/${branch}`], { secrets });
+      runGit(workDir, ["fetch", "--depth=1", "origin", `refs/heads/${branch}:refs/remotes/origin/${branch}`], { secrets, env: authEnv });
       runGit(workDir, ["checkout", "-q", "-B", branch, `refs/remotes/origin/${branch}`], { secrets });
     } else {
       runGit(workDir, ["checkout", "-q", "--orphan", branch], { secrets });
     }
-    return { workDir, remoteUrl, authArgs, secrets, remoteExists };
+    return { workDir, remoteUrl, authEnv, secrets, remoteExists };
   } catch (error) {
     await rm(workDir, { recursive: true, force: true });
     throw error;
@@ -249,7 +274,7 @@ async function preparePagesWorkdir(
 
 /**
  * Publish a bundled static Explore site directory to `<pathPrefix>/<slug>/` on `<branch>` (default `gh-pages`).
- * Never modifies the caller's checkout or embeds credentials in remote URLs or logs.
+ * Never modifies the caller's checkout or embeds credentials in remote URLs, argv, or logs.
  */
 export async function publishToGitHubPages(options: GitHubPagesPublishOptions): Promise<GitHubPagesPublishResult> {
   const branch = validateBranch(options.branch ?? DEFAULT_PAGES_BRANCH);
@@ -266,7 +291,7 @@ export async function publishToGitHubPages(options: GitHubPagesPublishOptions): 
   const realSiteRoot = await realpath(resolve(options.siteDirectory));
   const repoDir = resolve(options.repositoryDir);
 
-  const { workDir, authArgs, secrets } = await preparePagesWorkdir(repoDir, branch, options.token);
+  const { workDir, authEnv, secrets } = await preparePagesWorkdir(repoDir, branch, options.token, Boolean(options.dryRun));
   try {
     const applyAndCommit = async (): Promise<string> => {
       // Ensure .nojekyll exists at the branch root so GitHub Pages never runs Jekyll.
@@ -301,18 +326,18 @@ export async function publishToGitHubPages(options: GitHubPagesPublishOptions): 
     let commit = await applyAndCommit();
 
     if (options.push !== false && !options.dryRun) {
-      const pushResult = runGit(workDir, [...authArgs, "push", "origin", `HEAD:refs/heads/${branch}`], { allowFailure: true, secrets });
-      if (pushResult.status !== 0) {
-        // Retry once in case a concurrent workflow run updated the Pages branch between fetch and push.
+      const maxAttempts = 4;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const pushResult = runGit(workDir, ["push", "origin", `HEAD:refs/heads/${branch}`], { allowFailure: true, secrets, env: authEnv });
+        if (pushResult.status === 0) break;
         const isNonFastForward = /non-fast-forward|fetch first|rejected/i.test(pushResult.stderr);
-        if (!isNonFastForward) {
+        if (!isNonFastForward || attempt === maxAttempts) {
           const detail = redact(`${pushResult.stderr}\n${pushResult.stdout}`.trim(), secrets);
           throw new Error(`git push to ${branch} failed (exit ${pushResult.status})${detail ? `: ${detail}` : ""}`);
         }
-        runGit(workDir, [...authArgs, "fetch", "--depth=1", "origin", `refs/heads/${branch}:refs/remotes/origin/${branch}`], { secrets });
+        runGit(workDir, ["fetch", "--depth=1", "origin", `refs/heads/${branch}:refs/remotes/origin/${branch}`], { secrets, env: authEnv });
         runGit(workDir, ["reset", "--hard", `refs/remotes/origin/${branch}`], { secrets });
         commit = await applyAndCommit();
-        runGit(workDir, [...authArgs, "push", "origin", `HEAD:refs/heads/${branch}`], { secrets });
       }
     }
 
@@ -334,7 +359,7 @@ export async function removeFromGitHubPages(options: GitHubPagesRemoveOptions): 
   const targetRelPath = [...prefixSegments, slug].join("/");
   const repoDir = resolve(options.repositoryDir);
 
-  const { workDir, authArgs, secrets, remoteExists } = await preparePagesWorkdir(repoDir, branch, options.token);
+  const { workDir, authEnv, secrets, remoteExists } = await preparePagesWorkdir(repoDir, branch, options.token);
   try {
     if (!remoteExists) return false;
     const destDir = resolve(workDir, targetRelPath);
@@ -360,7 +385,7 @@ export async function removeFromGitHubPages(options: GitHubPagesRemoveOptions): 
     );
 
     if (options.push !== false) {
-      runGit(workDir, [...authArgs, "push", "origin", `HEAD:refs/heads/${branch}`], { secrets });
+      runGit(workDir, ["push", "origin", `HEAD:refs/heads/${branch}`], { secrets, env: authEnv });
     }
     return true;
   } finally {

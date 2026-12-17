@@ -20,7 +20,7 @@ import { WEB_WORKFLOW_FILES, installCiFiles } from "../ci/workflow-install.js";
 import { readRouteEntry } from "../ci/route-entry.js";
 import { buildVerifiedPlan } from "../ci/verified-plan.js";
 import { formatCaptureCheck, formatDoctorReport, referencedSecretNames, runCaptureCheck, runDoctor } from "../ci/doctor.js";
-import { readExploreConfig, readExploreInstructions, resolveTargetConfig, configTargets, posedTargets, hostedRepackPeers, isTargetId, withRunOverrides, warnIgnoredExpiry, configPlatforms as listPlatforms, EXPLORE_PLATFORMS, DEFAULT_EXPLORE_CONFIG_PATH, type ExplorePlatform } from "../config/explore-config.js";
+import { readExploreConfig, readExploreInstructions, resolveTargetConfig, configTargets, posedTargets, hostedRepackPeers, isTargetId, withRunOverrides, warnIgnoredExpiry, configPlatforms as listPlatforms, EXPLORE_PLATFORMS, DEFAULT_EXPLORE_CONFIG_PATH, type ExploreConfig, type ExplorePlatform } from "../config/explore-config.js";
 import { argumentError, output, required, has, flag, flags, nonNegativeInteger, oneOf, positiveInteger } from "./args.js";
 import { help } from "./help.js";
 import { CiError } from "../shared/ci-errors.js";
@@ -164,13 +164,24 @@ export async function ciDeployPages(): Promise<void> {
   const loaded = await Promise.all(inputPaths.map(readCiReportInput));
   const primary = loaded[0]!;
   const pr = primary.publicReview.pullRequest;
-  const preview = primary.preview;
-  const branch = flag("branch") ?? preview?.branch ?? DEFAULT_PAGES_BRANCH;
-  const pathPrefix = flag("path-prefix") ?? preview?.pathPrefix ?? DEFAULT_PAGES_PATH_PREFIX;
+  const repoDir = resolve(required("repo"));
+  const appDir = flag("app-dir") ?? ".";
+  const configPath = flag("config") ?? DEFAULT_EXPLORE_CONFIG_PATH;
+  // Read preview hosting/branch/pathPrefix ONLY from the trusted default-branch repository checkout,
+  // never from the PR head's report-input.json, so untrusted PR edits cannot redirect contents: write pushes.
+  let trustedPreview: NonNullable<ExploreConfig["report"]>["preview"] | undefined;
+  const trustedProjectDir = resolve(repoDir, appDir);
+  if (await exists(join(trustedProjectDir, configPath))) {
+    trustedPreview = (await readExploreConfig(trustedProjectDir, configPath)).report?.preview;
+  }
+  const hosting = trustedPreview?.hosting;
+  const shouldPublishPages = hosting === undefined || hosting === "github-pages";
+  const branch = flag("branch") ?? trustedPreview?.branch ?? DEFAULT_PAGES_BRANCH;
+  const pathPrefix = flag("path-prefix") ?? trustedPreview?.pathPrefix ?? DEFAULT_PAGES_PATH_PREFIX;
   const slug = required("slug");
-  const dryRun = has("dry-run") || preview?.hosting === "static";
+  const dryRun = has("dry-run") || !shouldPublishPages;
   const published = await publishToGitHubPages({
-    repositoryDir: resolve(required("repo")),
+    repositoryDir: repoDir,
     siteDirectory: resolve(required("site")),
     repository: pr.repository,
     branch,
@@ -181,7 +192,25 @@ export async function ciDeployPages(): Promise<void> {
     push: !has("no-push") && !dryRun,
   });
   let commentUpdated = false;
-  if (!dryRun && pr.origin !== "compare" && pr.origin !== "local" && process.env.GITHUB_TOKEN?.trim()) {
+  if (pr.origin !== "compare" && pr.origin !== "local" && process.env.GITHUB_TOKEN?.trim()) {
+    const token = process.env.GITHUB_TOKEN.trim();
+    const response = await fetch(`https://api.github.com/repos/${pr.repository}/pulls/${pr.number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      throw new CiError({ code: "GITHUB_REQUEST_FAILED", stage: "publication",
+        message: `Could not verify pull request #${pr.number} before updating comment (${response.status}).`,
+        nextAction: "Check GITHUB_TOKEN pull-requests permissions and rerun the publish job." });
+    }
+    const current = await response.json() as { state?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } }; base?: { sha?: string } };
+    if (current.state !== "open" || current.head?.repo?.full_name !== pr.repository || current.head?.ref !== pr.head.ref) {
+      throw new CiError({ code: "PR_CHANGED", stage: "publication",
+        message: "PR closed or changed branches before the web Explore report was published.",
+        nextAction: "Run Explore for the current PR head and base before publishing a ready report." });
+    }
+    const superseded = current.head?.sha !== pr.head.sha || current.base?.sha !== pr.base.sha;
     const artifactUrl = flag("artifact-url");
     for (const item of loaded) {
       const target = item.commentState.target ?? item.publicReview.runtime.target;
@@ -195,20 +224,27 @@ export async function ciDeployPages(): Promise<void> {
         ...(artifactUrl ? { artifactUrl } : {}),
         ...(targetId ? { target: targetId } : {}),
       });
-      links.preview = staticSiteLinks(published.url, targetId);
-      const state = { ...item.commentState, phase: "ready" as const, links, artifactOnly: false, updatedAt: Date.now() };
-      const body = renderPublicComment(state);
+      if (!dryRun) links.preview = staticSiteLinks(published.url, targetId);
+      const state = {
+        ...item.commentState,
+        phase: "ready" as const,
+        links,
+        artifactOnly: dryRun,
+        ...(superseded ? { superseded: true } : {}),
+        updatedAt: Date.now(),
+      };
+      const body = renderPublicComment(state, undefined, targetId);
       await upsertStickyComment({
         repository: pr.repository,
         issueNumber: pr.number,
         body,
         ...platformSectionMerge(state, targetId),
-        token: process.env.GITHUB_TOKEN,
+        token,
       });
       commentUpdated = true;
     }
   }
-  output({ ok: true, ...published, dryRun, commentUpdated });
+  output({ ok: true, ...published, published: !dryRun, dryRun, commentUpdated });
 }
 
 /** The failure job's comment for a job that died before Explore could post its own: `ci:failure --pr N --head SHA --base SHA [--diagnostics DIR] [--platform P]`. */

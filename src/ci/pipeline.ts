@@ -823,6 +823,7 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
     state.warnings = [...new Set([...plan.unresolved, ...plan.diagnostics.base, ...plan.diagnostics.head])].sort();
     state.capture = { planned: { base: plan.baseCaptureSurfaceIds.length, head: plan.headCaptureSurfaceIds.length },
       done: { base: 0, head: 0 }, baseFromCache: false };
+    if (runTargets.length > 0) state.target = runTargets[0]!;
     if (runTargets.length > 1) state.targets = runTargets;
     await assertCurrentHead(); await postComment();
 
@@ -903,6 +904,7 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
         platforms: options.platforms ?? ["web"],
         target: vtRunTarget,
         ...(runTargets.length > 1 ? { targets: runTargets } : {}),
+        ...(sides.head.execution?.viewport ? { viewport: sides.head.execution.viewport } : {}),
         app: {},
       });
       const contract = quarantineReviewContract(prepared.review);

@@ -14,6 +14,9 @@ import { bundleStaticSite, STATIC_SITE_CONTRACT, staticSiteTargetUrl } from "../
 import { githubPagesBaseUrl, publishToGitHubPages, removeFromGitHubPages } from "../../dist/report/github-pages.js";
 import { previewLinks, staticSiteLinks, viewerLinks } from "../../dist/report/viewer-links.js";
 import { renderWorkflow, WEB_WORKFLOW_FILES, workflowIssues } from "../../dist/ci/workflow-install.js";
+import { parseExploreConfig } from "../../dist/config/explore-config.js";
+import { readCommentRecords } from "../../dist/report/pr-comment-record.js";
+import { platformSectionMerge, renderPublicComment } from "../../dist/report/pr-comment-body.js";
 
 const VIEWER_ROOT = resolve("dist/viewer");
 
@@ -484,4 +487,112 @@ test("renderWorkflow supports lockfile-free web repos and package managers on ex
   assert.match(renderedPnpm, /pnpm install --frozen-lockfile --ignore-scripts/);
   assert.match(renderedPnpm, /TEST_TOKEN: \$\{\{ secrets\.TEST_TOKEN \}\}/);
   assert.deepEqual(workflowIssues("explore-web-review.yml", renderedPnpm, pnpmLayout), []);
+});
+
+test("GitHub Pages publishing rejects default branches, supports offline dryRun, and PR comment records preserve web platform", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "explore-pages-guard-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const repoDir = join(root, "no-remote-repo");
+  const siteDir = join(root, "site");
+  await mkdir(repoDir, { recursive: true });
+  await mkdir(siteDir, { recursive: true });
+  git(repoDir, "init", "-q", "-b", "main");
+  git(repoDir, "config", "user.name", "Developer");
+  git(repoDir, "config", "user.email", "dev@example.com");
+  await writeFile(join(repoDir, "index.html"), "<h1>Hi</h1>");
+  git(repoDir, "add", "index.html");
+  git(repoDir, "commit", "-q", "-m", "init");
+  await writeFile(join(siteDir, "index.html"), "<!doctype html><html><body>Site</body></html>");
+
+  // 1. Default branches main/master are rejected by both config parser and publishToGitHubPages.
+  for (const forbidden of ["main", "master", "MAIN"]) {
+    assert.throws(() => parseExploreConfig(`
+app:
+  platform: web
+report:
+  preview:
+    hosting: github-pages
+    branch: ${forbidden}
+`), /non-default Git branch/i);
+    await assert.rejects(() => publishToGitHubPages({
+      repositoryDir: repoDir,
+      siteDirectory: siteDir,
+      repository: "acme/web-app",
+      branch: forbidden,
+      slug: "pr-1",
+    }), /Invalid GitHub Pages branch name|default branch/i);
+  }
+
+  // 2. Offline dryRun works cleanly with zero remotes configured (never calls git ls-remote/fetch).
+  const dry = await publishToGitHubPages({
+    repositoryDir: repoDir,
+    siteDirectory: siteDir,
+    repository: "acme/web-app",
+    slug: "pr-offline",
+    dryRun: true,
+  });
+  assert.equal(dry.branch, "gh-pages");
+  assert.match(dry.commit, /^[0-9a-f]{40}$/);
+  assert.equal(dry.url, "https://acme.github.io/web-app/explore/pr-offline/");
+
+  // 3. PR comment records preserve platform: "web" when rendered, parsed back, and merged across viewport targets.
+  const mobileTarget = { id: "web-mobile", platform: "web", label: "Mobile (390×844)" };
+  const desktopTarget = { id: "web-desktop", platform: "web", label: "Desktop (1440×900)" };
+  const targets = [mobileTarget, desktopTarget];
+  const baseState = {
+    pullRequest: {
+      origin: "pull-request",
+      repository: "acme/web-app",
+      repositoryId: "123",
+      number: 42,
+      title: "Web PR",
+      url: "https://github.com/acme/web-app/pull/42",
+      base: { ref: "main", sha: "b".repeat(40) },
+      head: { ref: "feat/web", sha: "a".repeat(40) },
+    },
+    mode: "all",
+    executionMode: "deterministic",
+    runId: "12345",
+    runAttempt: "1",
+    startedAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_010_000,
+    phase: "ready",
+    configPath: ".expo-explore/config.yaml",
+    build: { platform: "web", profile: "web", bundleId: "web.local" },
+    targets,
+    links: viewerLinks({
+      repository: "acme/web-app",
+      headSha: "a".repeat(40),
+      runId: "12345",
+      runAttempt: "1",
+      configPath: ".expo-explore/config.yaml",
+      target: "web-mobile",
+      previewUrl: "https://acme.github.io/web-app/explore/pr-42/",
+    }),
+  };
+  const mobileState = { ...baseState, target: mobileTarget };
+  const firstComment = renderPublicComment(mobileState, undefined, "web-mobile");
+  const firstRecords = readCommentRecords(firstComment);
+  assert.equal(firstRecords.current["web-mobile"]?.platform, "web");
+
+  const desktopState = {
+    ...baseState,
+    target: desktopTarget,
+    links: viewerLinks({
+      repository: "acme/web-app",
+      headSha: "a".repeat(40),
+      runId: "12345",
+      runAttempt: "1",
+      configPath: ".expo-explore/config.yaml",
+      target: "web-desktop",
+      previewUrl: "https://acme.github.io/web-app/explore/pr-42/",
+    }),
+  };
+  const mergedComment = platformSectionMerge(desktopState, "web-desktop").merge(firstComment);
+  const mergedRecords = readCommentRecords(mergedComment);
+  assert.equal(mergedRecords.current["web-mobile"]?.platform, "web");
+  assert.equal(mergedRecords.current["web-desktop"]?.platform, "web");
+  assert.match(mergedComment, /Mobile \\\(390×844\\\)/);
+  assert.match(mergedComment, /Desktop \\\(1440×900\\\)/);
 });

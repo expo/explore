@@ -608,14 +608,17 @@ export type ResolvedWebViewportTarget = {
 export function webViewportTargets(config: ExploreConfig): ResolvedWebViewportTarget[] {
   const browser = config.web?.browser ?? "chromium";
   const viewports = config.web?.viewports ?? DEFAULT_WEB_VIEWPORTS;
-  return Object.entries(viewports).map(([key, viewport]) => ({
-    id: `web-${key}`,
-    key,
-    platform: "web" as const,
-    label: viewport.label ?? `${key[0]!.toUpperCase()}${key.slice(1)} (${viewport.width}×${viewport.height})`,
-    viewport,
-    browser,
-  }));
+  const entries = Object.entries(viewports);
+  const explicitTarget = config.target && config.target.id !== "web" ? config.target : undefined;
+  return entries.map(([key, viewport]) => {
+    const id = explicitTarget
+      ? (entries.length === 1 ? explicitTarget.id : `${explicitTarget.id.slice(0, Math.max(1, 31 - key.length))}-${key}`)
+      : `web-${key}`;
+    const label = explicitTarget && entries.length === 1
+      ? explicitTarget.label
+      : (viewport.label ?? `${key[0]!.toUpperCase()}${key.slice(1)} (${viewport.width}×${viewport.height})`);
+    return { id, key, platform: "web" as const, label, viewport, browser };
+  });
 }
 
 /** The targets a configuration captures, in order: its `targets`, else one per platform, named after it. */
@@ -670,7 +673,7 @@ export function resolveTargetConfig(config: ExploreConfig, selection: { target?:
     app: { ...config.app, platform: entry.platform, bundleId: entry.bundleId ?? (entry.platform === "web" ? "web.local" : config.app.bundleId),
       easProfile: entry.easProfile ?? (entry.platform === "web" ? "web" : config.app.easProfile) },
     ...(entry.platform === "web" ? { web: { ...config.web, ...(entry.browser ? { browser: entry.browser } : {}),
-      ...(entry.viewport ? { viewports: { [chosen.id.replace(/^web-/, "")]: entry.viewport } } : {}) } } : {}),
+      ...(entry.viewport ? { viewports: { default: entry.viewport } } : {}) } } : {}),
     device: { name: entry.device ?? (entry.platform === "web" ? chosen.label : primary ? config.device.name : DEFAULT_ANDROID_DEVICE),
       // A target's own pose; else the top-level one, which belongs to the primary platform's device.
       ...(entry.pose ? { pose: entry.pose } : primary && !entry.device && config.device.pose ? { pose: config.device.pose } : {}) } };
@@ -826,8 +829,9 @@ function previewConfig(value: unknown): NonNullable<ExploreConfig["report"]>["pr
     fail("report.preview.project must be a lowercase Expo Services project slug", "report.preview.project");
   }
   const branch = optionalText(preview.branch, "report.preview.branch", 64);
-  if (branch !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch)) {
-    fail("report.preview.branch must be a valid Git branch name", "report.preview.branch");
+  if (branch !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) || branch.includes("..") || branch.endsWith("/") || branch.endsWith(".lock")
+    || /^(main|master)$/i.test(branch))) {
+    fail("report.preview.branch must be a valid non-default Git branch name (for example gh-pages)", "report.preview.branch");
   }
   const pathPrefix = optionalText(preview.pathPrefix, "report.preview.pathPrefix", 128);
   if (pathPrefix !== undefined && (pathPrefix.startsWith("/") || pathPrefix.includes("..") || !/^[A-Za-z0-9._/-]+$/.test(pathPrefix))) {

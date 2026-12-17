@@ -694,13 +694,15 @@ export async function runCaptureCheck(options: { project: string; output: string
     message: `The capture check output ${output} is not inside the system temporary directory ${temporary}.`,
     nextAction: "Omit --output to use a new temporary directory, or pass a directory inside the system temporary directory." });
   let failure: CaptureCheckResult["failure"];
+  let baselineDirectory: string | undefined;
   try {
     // Agent mode with no API key set uses the local claude or codex login, as a local review does.
     const subscription = config.mode === "agent" && config.agent !== undefined && !(options.environment ?? process.env)[PROVIDERS[config.agent.provider].secret]?.trim();
-    await runBaselineCi({ ...(options.platform ? { platform: options.platform } : {}), project, sha: commit, output, config, useLocalEasSession: true,
+    const baseline = await runBaselineCi({ ...(options.platform ? { platform: options.platform } : {}), project, sha: commit, output, config, useLocalEasSession: true,
       ...(subscription ? { subscription: true } : {}),
       ...(options.environment ? { environment: options.environment } : {}), ...(options.runner ? { runner: options.runner } : {}),
       ...(options.progress ? { progress: options.progress } : {}) });
+    baselineDirectory = baseline.directory;
   } catch (error) {
     const ci = toCiError(error);
     failure = { code: ci.code, message: ci.message, nextAction: ci.nextAction };
@@ -709,7 +711,7 @@ export async function runCaptureCheck(options: { project: string; output: string
     try { return JSON.parse(await readFile(path, "utf8")) as T; } catch { return undefined; }
   };
   const plan = await read<SourceCapturePlan>(join(output, "execution-plan.json"));
-  const exportDirectory = join(output, "baseline-export");
+  const exportDirectory = baselineDirectory ?? join(output, "baseline-export");
   const routes = plan ? summarizeCaptureCheck(plan, await read<CaptureBundle>(join(exportDirectory, "bundle.json")), exportDirectory) : [];
   return { ok: !failure && routes.every(route => route.status === "captured"), commit, output, routes, ...(failure ? { failure } : {}) };
 }

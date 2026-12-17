@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { access, cp, lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import type { WebConfig } from "../../config/explore-config.js";
 import { CiError, environmentSecrets, redactSecrets } from "../../shared/ci-errors.js";
 import { baseEnvironment } from "../common.js";
@@ -393,9 +393,10 @@ async function runBuildCommand(options: {
 }
 
 async function resolveStaticRoot(projectDir: string, detected: DetectedWebApp, explicitStaticDir?: string): Promise<string> {
+  const realProject = await realpath(projectDir);
   if (explicitStaticDir !== undefined) {
-    const target = resolve(projectDir, explicitStaticDir);
-    if (!isWithin(projectDir, target)) {
+    const target = resolve(realProject, explicitStaticDir);
+    if (!isWithin(realProject, target)) {
       throw new CiError({
         code: "WEB_STATIC_DIR_INVALID",
         stage: "preflight",
@@ -411,15 +412,34 @@ async function resolveStaticRoot(projectDir: string, detected: DetectedWebApp, e
         nextAction: "Ensure web.build produces files in web.staticDir or update web.staticDir in .expo-explore/config.yaml.",
       });
     }
-    return target;
+    const realTarget = await realpath(target);
+    if (!isWithin(realProject, realTarget)) {
+      throw new CiError({
+        code: "WEB_STATIC_DIR_INVALID",
+        stage: "preflight",
+        message: `web.staticDir resolves outside the project directory via symlink: ${explicitStaticDir}`,
+        nextAction: "Point web.staticDir at a real directory inside the project.",
+      });
+    }
+    return realTarget;
   }
 
   const candidates = detected.staticDir
     ? [detected.staticDir, "dist", "build", "out", "public"]
     : ["dist", "build", "out", "public"];
   for (const relativeDir of [...new Set(candidates)]) {
-    const target = resolve(projectDir, relativeDir);
-    if (await isDirectory(target)) return target;
+    const target = resolve(realProject, relativeDir);
+    if (!(await isDirectory(target))) continue;
+    const realTarget = await realpath(target);
+    if (!isWithin(realProject, realTarget)) {
+      throw new CiError({
+        code: "WEB_STATIC_DIR_INVALID",
+        stage: "preflight",
+        message: `Static directory "${relativeDir}" resolves outside the project directory via symlink.`,
+        nextAction: "Keep static web output directories inside the project checkout.",
+      });
+    }
+    return realTarget;
   }
   throw new CiError({
     code: "WEB_STATIC_DIR_MISSING",
@@ -431,49 +451,76 @@ async function resolveStaticRoot(projectDir: string, detected: DetectedWebApp, e
 
 function cloneDirectoryFast(source: string, destination: string): boolean {
   const args = process.platform === "darwin" ? ["-cR", source, destination]
-    : process.platform === "linux" ? ["-al", source, destination]
+    : process.platform === "linux" ? ["--reflink=auto", "-a", source, destination]
     : undefined;
   if (!args) return false;
   const result = spawnSync("cp", args, { stdio: "ignore", timeout: 60_000 });
   return result.status === 0;
 }
 
-async function nearestNodeModules(startDir: string): Promise<string | undefined> {
-  let current = startDir;
-  for (;;) {
-    const candidate = join(current, "node_modules");
-    if (await fileExists(candidate)) return await realpath(candidate);
+async function resolveWorkspaceRoot(projectDir: string): Promise<string> {
+  const gitRoot = spawnSync("git", ["-C", projectDir, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 10_000 });
+  if (gitRoot.status === 0 && gitRoot.stdout.trim()) {
+    const realGitRoot = await realpath(gitRoot.stdout.trim()).catch(() => undefined);
+    if (realGitRoot && isWithin(realGitRoot, projectDir)) return realGitRoot;
+  }
+  let current = projectDir;
+  let found = projectDir;
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (await fileExists(join(current, "pnpm-workspace.yaml")) || await fileExists(join(current, "node_modules"))) {
+      found = current;
+    }
     const parent = dirname(current);
-    if (parent === current) return undefined;
+    if (parent === current) break;
     current = parent;
   }
+  return found;
 }
 
 /**
- * Copy the project into an isolated build directory inside `workDir` (excluding `.git`) so build tools
- * such as Next.js (`next-env.d.ts`, `.next/`), Vite (`dist/`), and Expo Web (`.expo/`, `dist/`) never
- * mutate the reviewed Git checkout. Uses instant APFS clones (macOS) or hardlinks (Linux) for `node_modules`.
+ * Copy the project (or monorepo workspace root when `projectDir` sits in a subdirectory) into an isolated
+ * staging directory inside `workDir` (excluding `.git`) so build tools such as Next.js (`next-env.d.ts`, `.next/`),
+ * Vite (`dist/`), and Expo Web (`.expo/`, `dist/`) never mutate the reviewed Git checkout while preserving
+ * monorepo workspace symlinks and pnpm `.pnpm` store links.
  */
 async function stageProjectForBuild(projectDir: string, workDir: string): Promise<string> {
-  const buildDir = resolve(workDir, "app");
-  await mkdir(buildDir, { recursive: true });
-  const entries = await readdir(projectDir, { withFileTypes: true });
+  const workspaceRoot = await resolveWorkspaceRoot(projectDir);
+  const stagedRoot = resolve(workDir, "workspace");
+  await mkdir(stagedRoot, { recursive: true });
+  const entries = await readdir(workspaceRoot, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") continue;
-    const src = join(projectDir, entry.name);
-    const dest = join(buildDir, entry.name);
+    if (entry.name === ".git") continue;
+    const src = join(workspaceRoot, entry.name);
+    const dest = join(stagedRoot, entry.name);
     const info = await lstat(src);
+    if (entry.name === "node_modules") {
+      const realModules = await realpath(src);
+      if (!cloneDirectoryFast(realModules, dest)) {
+        await cp(realModules, dest, { recursive: true, verbatimSymlinks: true });
+      }
+      continue;
+    }
     if (info.isSymbolicLink()) continue;
-    await cp(src, dest, { recursive: true });
-  }
-  const nodeModules = await nearestNodeModules(projectDir);
-  if (nodeModules) {
-    const destModules = join(buildDir, "node_modules");
-    if (!cloneDirectoryFast(nodeModules, destModules)) {
-      await cp(nodeModules, destModules, { recursive: true });
+    if (info.isDirectory()) {
+      if (!cloneDirectoryFast(src, dest)) {
+        await cp(src, dest, { recursive: true, verbatimSymlinks: true });
+      }
+    } else if (info.isFile()) {
+      await cp(src, dest);
     }
   }
-  return buildDir;
+  const relProject = relative(workspaceRoot, projectDir);
+  const stagedProject = relProject ? resolve(stagedRoot, relProject) : stagedRoot;
+  // Also preserve a project-local symlinked `node_modules` (e.g. fixture test caches) if workspace root had none.
+  const localModules = join(projectDir, "node_modules");
+  const stagedLocalModules = join(stagedProject, "node_modules");
+  if (await fileExists(localModules) && !(await fileExists(stagedLocalModules))) {
+    const realLocal = await realpath(localModules);
+    if (!cloneDirectoryFast(realLocal, stagedLocalModules)) {
+      await cp(realLocal, stagedLocalModules, { recursive: true, verbatimSymlinks: true });
+    }
+  }
+  return stagedProject;
 }
 
 /**

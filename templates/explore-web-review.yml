@@ -73,7 +73,6 @@ jobs:
       pr_number: ${{ steps.pr.outputs.pr_number }}
       base: ${{ steps.pr.outputs.base }}
       head: ${{ steps.pr.outputs.head }}
-      preview: ${{ steps.capture.outputs.preview }}
     steps:
       - *setup-node
       - *install-explore
@@ -98,11 +97,7 @@ jobs:
             if [ "$attempt" = 2 ]; then echo '::error title=WEB_FONTS_INSTALL_FAILED::apt-get could not install fonts-noto-cjk; rerun the job.'; exit 1; fi
             echo "::warning title=WEB_FONTS_INSTALL_RETRY::apt-get did not install fonts-noto-cjk on attempt $attempt; trying again."
           done
-          if [[ -x "$TOOLS/node_modules/.bin/playwright" ]]; then
-            "$TOOLS/node_modules/.bin/playwright" install --with-deps chromium
-          else
-            npx --yes playwright install --with-deps chromium
-          fi
+          node "$TOOLS/node_modules/playwright-core/cli.js" install --with-deps chromium
       - name: Install app dependencies
         shell: bash
         run: |
@@ -117,9 +112,6 @@ jobs:
         id: capture
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           # App-test secrets: one NAME: line per {{secret:NAME}} input in .expo-explore (expo-explore setup adds them).
         shell: bash
         run: |
@@ -131,13 +123,6 @@ jobs:
             --pull-request "$RUNNER_TEMP/explore-pr.json" \
             --output "$RUNNER_TEMP/explore-review" \
             --config .expo-explore/config.yaml
-      - name: Bundle self-contained static Explore site
-        shell: bash
-        run: |
-          set -euo pipefail
-          node "$TOOLS/dist/cli.js" ci:bundle-site \
-            --inputs "$RUNNER_TEMP/explore-review" \
-            --output "$RUNNER_TEMP/explore-site"
       - name: Upload web review report artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -145,19 +130,16 @@ jobs:
           path: ${{ runner.temp }}/explore-review
           retention-days: 30
           if-no-files-found: error
-      - name: Upload static Explore site artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: explore-web-site-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/explore-site
-          retention-days: 30
-          if-no-files-found: error
-  # Publish the static Explore site to GitHub Pages (gh-pages branch) with GITHUB_TOKEN and update the sticky PR comment.
+  # Bundle the static Explore Viewer site on a clean runner from validated report data only,
+  # publish to GitHub Pages (when enabled on the default branch) with GITHUB_TOKEN, and update the sticky PR comment.
   publish:
     needs: [resolve, capture]
     if: needs.capture.result == 'success' && !cancelled()
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    concurrency:
+      group: explore-web-pages-publish
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: read
@@ -172,20 +154,33 @@ jobs:
         with:
           name: explore-web-review-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/explore-review
-      - name: Download static Explore site artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - name: Bundle self-contained static Explore site
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$TOOLS/dist/cli.js" ci:bundle-site \
+            --inputs "$RUNNER_TEMP/explore-review" \
+            --output "$RUNNER_TEMP/explore-site"
+      - name: Upload static Explore site artifact
+        id: site
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: explore-web-site-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/explore-site
+          retention-days: 30
+          if-no-files-found: error
       - name: Publish Explore site to GitHub Pages and update PR comment
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.capture.outputs.pr_number || needs.resolve.outputs.pr_number }}
+          SITE_ARTIFACT_URL: ${{ steps.site.outputs.artifact-url }}
         shell: bash
         run: |
           set -euo pipefail
           node "$TOOLS/dist/cli.js" ci:deploy-pages \
             --repo "$GITHUB_WORKSPACE/repo" \
+            --app-dir "$APP_PROJECT_DIR" \
             --site "$RUNNER_TEMP/explore-site" \
             --inputs "$RUNNER_TEMP/explore-review" \
+            --artifact-url "$SITE_ARTIFACT_URL" \
             --slug "pr-${PR_NUMBER}"

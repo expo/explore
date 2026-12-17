@@ -339,6 +339,15 @@ function validatePublicReview(review: PublicReview, enforceComparisonEvidence: b
     throw new Error("Invalid public review workspace");
   }
   if (review.runtime.appIcon !== undefined) assertAppIcon(review.runtime.appIcon);
+  if (review.runtime.viewport !== undefined) {
+    const vp = review.runtime.viewport;
+    if (!vp || typeof vp !== "object" || Array.isArray(vp)
+      || !Number.isSafeInteger(vp.width) || vp.width <= 0
+      || !Number.isSafeInteger(vp.height) || vp.height <= 0
+      || (vp.deviceScaleFactor !== undefined && (typeof vp.deviceScaleFactor !== "number" || !Number.isFinite(vp.deviceScaleFactor) || vp.deviceScaleFactor <= 0))) {
+      throw new Error("Public review viewport is invalid");
+    }
+  }
   assertLaunchEvidence(review, enforceComparisonEvidence);
   const ids = new Set<string>();
   const sideBuildIds = { base: new Set<string>(), head: new Set<string>() };

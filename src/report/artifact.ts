@@ -69,7 +69,9 @@ async function readInputUnchecked(inputPath: string): Promise<CiReportInput> {
     // An `expiresAfterDays` from before Explore stopped setting an expiry is ignored.
     if (!["eas", "github-pages", "static"].includes(preview.hosting)
       || (preview.project !== undefined && !/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/.test(preview.project))
-      || (preview.owner !== undefined && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(preview.owner))) {
+      || (preview.owner !== undefined && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(preview.owner))
+      || (preview.branch !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/.test(preview.branch) || preview.branch.includes("..") || preview.branch === "main" || preview.branch === "master"))
+      || (preview.pathPrefix !== undefined && (preview.pathPrefix.startsWith("/") || preview.pathPrefix.includes("..") || !/^[A-Za-z0-9._/-]{1,128}$/.test(preview.pathPrefix)))) {
       throw new Error("Invalid hosted preview request");
     }
   }

@@ -13,7 +13,8 @@ import { webFixture } from "../fixtures/web-apps/manifest.mjs";
 const { runExploreSetup } = await tsImport("../../src/config/setup.ts", import.meta.url);
 const { installCiFiles, WEB_WORKFLOW_FILES } = await tsImport("../../src/ci/workflow-install.ts", import.meta.url);
 const { readRouteEntry } = await tsImport("../../src/ci/route-entry.ts", import.meta.url);
-const { runDoctor } = await tsImport("../../src/ci/doctor.ts", import.meta.url);
+const { runDoctor, runCaptureCheck } = await tsImport("../../src/ci/doctor.ts", import.meta.url);
+const { PLAYWRIGHT_VERSION } = await tsImport("../../src/shared/playwright-version.ts", import.meta.url);
 const { runLocalReview } = await tsImport("../../src/ci/local-review.ts", import.meta.url);
 const { bundleStaticSite } = await tsImport("../../src/report/static-site.ts", import.meta.url);
 const { publishToGitHubPages } = await tsImport("../../src/report/github-pages.ts", import.meta.url);
@@ -171,12 +172,21 @@ test("web setup, doctor, full multi-viewport local review, static Explore site, 
         assert.equal(surface.review?.status, "unchanged", `${report.target.id} (${scheme}) expected ${unchangedRoute} unchanged, got ${surface.review?.status}`);
       }
     }
+    // Verify viewport metadata is recorded on review.runtime.viewport for each web target.
+    assert.ok(reviewJson.review.runtime.viewport, `${report.target.id} missing review.runtime.viewport`);
+    assert.ok(reviewJson.review.runtime.viewport.width > 0 && reviewJson.review.runtime.viewport.height > 0);
     // Verify accessibility facts emitted now that runtime-evidence allows playwright-browser/web.
     assert.ok(
       reviewJson.review.surfaces.some((surface) => (surface.review?.facts?.length ?? 0) > 0),
       `${report.target.id} expected accessibility facts from DOM snapshots`,
     );
   }
+
+  // Verify doctor --capture (runCaptureCheck) works end-to-end on a web project.
+  const captureCheck = await runCaptureCheck({ project: repoDir, output: join(root, "capture-check") });
+  assert.equal(captureCheck.ok, true, `runCaptureCheck failed: ${JSON.stringify(captureCheck)}`);
+  const capturedCount = captureCheck.routes.filter((route) => route.status === "captured").length;
+  assert.ok(capturedCount >= 3, `expected >= 3 captured routes, got ${capturedCount}`);
 
   // 3. Bundle self-contained static Explore Viewer site and publish to bare remote gh-pages.
   const bundled = await bundleStaticSite({
@@ -243,4 +253,28 @@ test("web setup, doctor, full multi-viewport local review, static Explore site, 
   await page.keyboard.press("c");
   await page.locator('.compare-section img[data-screenshot-state="ready"]').first().waitFor({ state: "visible", timeout: 10_000 });
   assert.deepEqual(errors, [], `Viewer console/page errors:\n${errors.join("\n")}`);
+});
+
+test("packaged release installs playwright-core under npm ci --omit=dev --include=optional --ignore-scripts", async (t) => {
+  const pkg = JSON.parse(await readFile(resolve("package.json"), "utf8"));
+  assert.equal(pkg.optionalDependencies["playwright-core"], PLAYWRIGHT_VERSION);
+
+  const installDir = await mkdtemp(join(tmpdir(), "explore-prod-install-"));
+  t.after(() => rm(installDir, { recursive: true, force: true }));
+  await cp(resolve("package.json"), join(installDir, "package.json"));
+  await cp(resolve("package-lock.json"), join(installDir, "package-lock.json"));
+
+  const ci = spawnSync("npm", ["ci", "--omit=dev", "--include=optional", "--ignore-scripts", "--no-audit", "--no-fund"], {
+    cwd: installDir,
+    encoding: "utf8",
+  });
+  assert.equal(ci.status, 0, `npm ci --omit=dev --include=optional failed:\n${ci.stderr}\n${ci.stdout}`);
+
+  const cliPath = join(installDir, "node_modules", "playwright-core", "cli.js");
+  assert.ok((await stat(cliPath)).isFile(), "playwright-core/cli.js must be installed in production CI tools");
+  const probe = spawnSync(process.execPath, ["-e", 'import("playwright-core").then(m => { if (typeof m.chromium?.launch !== "function") process.exit(1); })'], {
+    cwd: installDir,
+    encoding: "utf8",
+  });
+  assert.equal(probe.status, 0, `import("playwright-core") failed in production install:\n${probe.stderr}`);
 });

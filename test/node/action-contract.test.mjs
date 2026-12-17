@@ -44,12 +44,18 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.equal(review.jobs.capture.permissions["pull-requests"], "write");
   assert.equal(review.jobs.report.permissions["pull-requests"], "write");
   assert.doesNotMatch(JSON.stringify(review.jobs.report), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
-  // Web review needs neither EXPO_TOKEN nor ffmpeg, and its publish job holds no provider secrets.
-  assert.doesNotMatch(webReviewSource, /EXPO_TOKEN|ffmpeg/);
+  // Web review needs neither EXPO_TOKEN, ffmpeg, nor LLM model secrets, and bundles its static site inside the isolated publish job.
+  assert.doesNotMatch(webReviewSource, /EXPO_TOKEN|ffmpeg|OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_WORKSPACE_ID/);
   assert.equal(webReview.jobs.publish.permissions.contents, "write");
   assert.equal(webReview.jobs.publish.permissions["pull-requests"], "write");
-  assert.doesNotMatch(JSON.stringify(webReview.jobs.resolve), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
-  assert.doesNotMatch(JSON.stringify(webReview.jobs.publish), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
+  assert.equal(webReview.jobs.publish.concurrency.group, "explore-web-pages-publish");
+  assert.equal(webReview.jobs.publish.concurrency["cancel-in-progress"], false);
+  assert.doesNotMatch(JSON.stringify(webReview.jobs.capture), /ci:bundle-site|npx --yes playwright/);
+  assert.match(JSON.stringify(webReview.jobs.capture), /playwright-core\/cli\.js/);
+  assert.match(JSON.stringify(webReview.jobs.publish), /ci:bundle-site/);
+  const publishStep = webReview.jobs.publish.steps.find(step => step.run?.includes("ci:deploy-pages"));
+  assert.ok(publishStep, "publish job must call ci:deploy-pages");
+  assert.match(publishStep.run, /--app-dir "\$APP_PROJECT_DIR"/);
 });
 
 test("CI and capture templates use Node 24 without skipping browser coverage or enabling privileged caches", async () => {
@@ -184,7 +190,7 @@ test("provider secrets reach runtime capture without entering static verificatio
 test("optional Anthropic workspace selection reaches capture steps only", () => {
   assert.equal(action.inputs.anthropic_workspace_id.required, false);
   assert.equal(action.inputs.anthropic_workspace_id.default, "");
-  for (const workflow of workflows) {
+  for (const workflow of [review, baseline, compare]) {
     assert.equal(workflow.env?.ANTHROPIC_WORKSPACE_ID, undefined);
     for (const job of Object.values(workflow.jobs)) {
       assert.equal(job.env?.ANTHROPIC_WORKSPACE_ID, undefined);

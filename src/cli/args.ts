@@ -103,7 +103,7 @@ const flagKinds: Record<string, Record<string, "value" | "boolean">> = {
   "ci:failure": { pr:"value", head:"value", base:"value", diagnostics:"value", target:"value", platform:"value" },
   "ci:deploy": { input:"value", report:"value", "artifact-url":"value", target:"value", platform:"value", inputs:"value", reports:"value" },
   "ci:bundle-site": { inputs:"value", input:"value", output:"value", title:"value", "viewer-root":"value" },
-  "ci:deploy-pages": { repo:"value", site:"value", inputs:"value", input:"value", slug:"value", branch:"value", "path-prefix":"value", "artifact-url":"value", "dry-run":"boolean", "no-push":"boolean" },
+  "ci:deploy-pages": { repo:"value", "app-dir":"value", config:"value", site:"value", inputs:"value", input:"value", slug:"value", branch:"value", "path-prefix":"value", "artifact-url":"value", "dry-run":"boolean", "no-push":"boolean" },
   "ci:pr": { pr:"value", output:"value", "app-dir":"value", config:"value" },
   "ci:find-baseline": { sha:"value", target:"value", platform:"value" },
   "ci:compare-refs": { project:"value", base:"value", head:"value", title:"value", output:"value" },

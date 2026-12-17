@@ -142,7 +142,8 @@ function resolveSurfaceLink(surface: WebCaptureSurface): { link: string; missing
   }
   const hasUnresolvedDynamic = /\[[^\]]+\]|:[A-Za-z_][A-Za-z0-9_]*/.test(link.split("?", 1)[0] ?? "");
   const missingParams = Boolean(surface.dynamic && hasUnresolvedDynamic) || hasUnresolvedDynamic;
-  if (!link.startsWith("/")) link = `/${link.replace(/^\/+/, "")}`;
+  // Normalize leading slashes so protocol-relative URLs (//evil.example/path) can never escape loopback origin.
+  link = `/${link.replace(/^\/+/, "")}`;
   return { link, missingParams };
 }
 
