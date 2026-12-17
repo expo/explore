@@ -1,0 +1,49 @@
+:root {
+  --bg: #ffffff;
+  --fg: #111827;
+  --muted: #4b5563;
+  --card: #f3f4f6;
+  --accent: #2563eb;
+  --hero: #fde68a;
+  --badge: #db2777;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b1120;
+    --fg: #f9fafb;
+    --muted: #cbd5e1;
+    --card: #1e293b;
+    --accent: #60a5fa;
+    --hero: #78350f;
+    --badge: #f472b6;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+nav { display: flex; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--card); }
+nav a { color: var(--accent); text-decoration: none; font-weight: 600; }
+main { padding: 24px; max-width: 1200px; margin: 0 auto; }
+.hero { background: var(--hero); border-radius: 16px; padding: 48px 32px; margin-bottom: 24px; }
+.hero h1 { margin: 0 0 12px; font-size: 40px; }
+.hero p { color: var(--muted); font-size: 18px; margin: 0 0 20px; }
+.button { display: inline-block; background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 12px 20px; font-size: 16px; cursor: pointer; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.card { background: var(--card); border-radius: 12px; padding: 24px; min-height: 160px; }
+.card h2 { margin-top: 0; }
+.price { font-size: 32px; font-weight: 700; }
+.badge { display: inline-block; background: var(--badge); color: #fff; border-radius: 999px; padding: 4px 12px; font-size: 13px; font-weight: 700; }
+footer { padding: 24px; color: var(--muted); text-align: center; }
+@media (min-width: 601px) and (max-width: 1024px) {
+  .grid { grid-template-columns: repeat(2, 1fr); }
+  .hero h1 { font-size: 32px; }
+}
+@media (max-width: 600px) {
+  nav { flex-direction: column; gap: 8px; }
+  .grid { grid-template-columns: 1fr; }
+  .hero { padding: 24px 16px; }
+  .hero h1 { font-size: 26px; }
+}
+.pricing-hero { background: linear-gradient(135deg, #f97316, #db2777); color: #fff; }
+.pricing-hero p { color: #fff7ed; }
+.button.secondary { background: transparent; color: var(--accent); border: 2px solid var(--accent); margin-left: 8px; }
