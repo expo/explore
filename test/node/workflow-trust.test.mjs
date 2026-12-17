@@ -398,3 +398,26 @@ test("ci.trustedAuthors on the default branch admits listed authors without writ
   const server = samplePr(); server.user.login = "devin-ai-integration[bot]";
   await assert.rejects(authorize(t, { pr: server, permission: "read", configStatus: 500 }), error => error.code === "GITHUB_REQUEST_FAILED" && error.retryable);
 });
+
+test("web baseline lookup only accepts successful default branch pushes for the exact base", async () => {
+  const sha = "a".repeat(40);
+  const valid = { workflow_id: 77, conclusion: "success", head_sha: sha, head_branch: "main",
+    event: "push", head_repository: { full_name: "acme/app" } };
+  const runs = [valid, ...[{ workflow_id: 99 }, { head_sha: "b".repeat(40) }, { head_branch: "feature" },
+    { conclusion: "failure" }, { event: "workflow_dispatch" }, { event: "pull_request_target" },
+    { head_repository: { full_name: "fork/app" } }].map(change => ({ ...valid, ...change }))];
+  const transport = async input => {
+    const url = new URL(input);
+    if (url.pathname === "/repos/acme/app") return Response.json({ default_branch: "main" });
+    if (url.pathname.endsWith("/actions/workflows/explore-web-review.yml")) return Response.json({ id: 77 });
+    if (url.pathname.endsWith("/actions/artifacts")) {
+      assert.equal(url.searchParams.get("name"), `explore-web-baseline-${sha}`);
+      return Response.json({ artifacts: runs.map((_, i) => ({ id: i + 10, workflow_run: { id: i + 1 }, expired: false })) });
+    }
+    if (url.pathname.includes("/actions/runs/")) return Response.json(runs[Number(url.pathname.split("/").pop()) - 1]);
+    throw new Error(`unexpected request ${url}`);
+  };
+  assert.deepEqual(await findOptionalBaseline({ sha, platform: "web", environment, transport }), { baseline: { id: 10, run: 1 } });
+  assert.deepEqual(await findOptionalBaseline({ sha, platform: "web", environment, transport: async input =>
+    new URL(input).pathname.endsWith("/artifacts") ? Response.json({ artifacts: [] }) : transport(input) }), {});
+});

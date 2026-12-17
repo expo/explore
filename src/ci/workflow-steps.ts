@@ -122,10 +122,12 @@ export async function baselineLookup(options: { sha: string; target?: string; pl
   const read = <T>(path: string) => githubGet<T>(path, context, transport);
   const get = <T>(path: string) => options.retry ? options.retry(() => read<T>(path)) : read<T>(path);
   const repository = await get<{ default_branch: string }>(`repos/${context.repository}`);
-  const workflow = await get<{ id: number }>(`repos/${context.repository}/actions/workflows/explore-baseline.yml`);
+  const web = options.platform === "web";
+  const workflowFile = web ? "explore-web-review.yml" : "explore-baseline.yml";
+  const workflow = await get<{ id: number }>(`repos/${context.repository}/actions/workflows/${workflowFile}`);
   if (!repository || !workflow) return undefined;
   // Baselines carry the target suffix; target ios also accepts the unsuffixed name older single-platform baseline workflows uploaded.
-  const names = [`explore-baseline-${options.sha}-${target}`, ...(target === "ios" ? [`explore-baseline-${options.sha}`] : [])];
+  const names = web ? [`explore-web-baseline-${options.sha}`] : [`explore-baseline-${options.sha}-${target}`, ...(target === "ios" ? [`explore-baseline-${options.sha}`] : [])];
   return { context, get, target, sha: options.sha, defaultBranch: repository.default_branch, workflow: workflow.id, names };
 }
 
@@ -160,7 +162,10 @@ export async function findBaselineArtifact(options: { sha: string; target?: stri
   for (const artifact of artifacts.filter(candidate => !candidate.expired).sort((a, b) => b.id - a.id)) {
     if (!artifact.workflow_run?.id) continue;
     const run = await get<GithubRun>(`repos/${context.repository}/actions/runs/${artifact.workflow_run.id}`);
-    if (!trustedBaselineRun(run, lookup) || (run.conclusion !== "success" && run.conclusion !== "failure")) continue;
+    if (!trustedBaselineRun(run, lookup)) continue;
+    if (options.platform === "web") {
+      if (run.event !== "push" || run.conclusion !== "success") continue;
+    } else if (run.conclusion !== "success" && run.conclusion !== "failure") continue;
     return { id: artifact.id, run: artifact.workflow_run.id };
   }
   return undefined;
@@ -194,6 +199,7 @@ export async function findOptionalBaseline(options: Parameters<typeof findBaseli
   try {
     const baseline = await findBaselineArtifact(options);
     if (baseline) return { baseline };
+    if (options.platform === "web") return {}; // A web review captures Base immediately on a miss.
   } catch (error) {
     return { warning: { code: error instanceof CiError ? error.code : "BASELINE_LOOKUP_FAILED",
       message: `No baseline is reused, so capture captures the base too: ${error instanceof Error ? error.message : String(error)}` } };

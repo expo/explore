@@ -110,6 +110,21 @@ One web report can include up to eight browser and viewport combinations. Each n
 
 Pages can make screenshots and report data public. Closing a PR leaves the site in place. To share only the 30-day Actions artifact, set `report.preview.hosting` to `static` on the default branch.
 
+#### Optional web baseline cache
+
+By default, each web review captures both commits. If several PRs often share the same base commit, add `baselineCache` under `web` in `.expo-explore/config.yaml` on the default branch.
+
+```yaml
+web:
+  baselineCache: true
+```
+
+On each default branch push, the web workflow checks this setting. When enabled, it captures all configured routes, viewports and appearances with Playwright and saves the screenshots and accessibility data as a GitHub Actions artifact for seven days. This adds work on pushes and uses artifact storage. The resolve and capture jobs need `actions: read` to find and download earlier runs' artifacts.
+
+PRs always capture Head. Explore reuses Before frames only from a successful default branch push for the exact Base commit, with matching browser, viewport, appearance and capture settings. It captures missing or incompatible frames on demand. A missing or expired artifact never changes which commits are compared.
+
+Set `baselineCache: false` or remove the key to stop creating and reusing baselines. Leave it off for sites whose data changes independently of Git. If you installed an older workflow, regenerate it once with `node "$EXPLORE" setup --workflows` using a release that supports this option.
+
 </details>
 
 ### Review a mobile app

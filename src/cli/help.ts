@@ -4,7 +4,7 @@ const GET_STARTED = `Get started (run these in the Expo app's directory):
   setup [--project DIRECTORY]
        (asks about the app and its routes, writes .expo-explore/config.yaml, and installs the
         GitHub workflows pinned to this version)
-       Flags, all optional: --platform ios|android --device NAME --scope changes|all --profile NAME --bundle-id ID
+       Flags, all optional: --platform ios|android|web --device NAME --scope changes|all --profile NAME --bundle-id ID
         --scheme SCHEME --navigation auto|expo-router|react-navigation
         --mode deterministic|agent --provider anthropic|openai --model ID
         --param ROUTE.NAME=VALUE --app-state "coding agent"|"setup template"|skip
@@ -17,7 +17,7 @@ const GET_STARTED = `Get started (run these in the Expo app's directory):
        (--offline skips Expo Services and GitHub; --check-model sends one small request with the local provider key)
   doctor --capture [--project DIRECTORY] [--output DIRECTORY] [--target ID | --platform ios|android] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local] [--yes]
        (captures the committed HEAD like the baseline workflow, with your eas login, and reports each route)
-  capture [--base REF] [--head REF | --committed] [--target ID | --platform ios|android] [--parallel N] [--scope all|changes]
+  capture [--base REF] [--head REF | --committed] [--target ID | --platform ios|android|web] [--parallel N] [--scope all|changes]
        [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local] [--upload] [--no-open] [--no-cache] [--output DIRECTORY] [--project DIRECTORY]
        (on this machine: checks out both commits in temporary worktrees, captures them with your eas login (in agent
         mode, also your local claude or codex login), and opens the report; the head is HEAD with your uncommitted changes, as eas build
@@ -71,15 +71,15 @@ const BINARY = `Prebuilt apps (no source needed; runs with your local claude or 
        Extra flags: --app-name NAME --app-version X.Y --port N, plus the explore:binary budget/model flags
        Afterwards: view --dir DIRECTORY, screen:list --dir DIRECTORY, gap:list --dir DIRECTORY`;
 
-const CI = `CI (the installed workflows run these; they manage remote Expo Simulators sessions):
+const CI = `CI (the installed workflows use Expo Simulators or Playwright):
   config:targets [--project DIRECTORY] [--config FILE]
        (lists the targets config.yaml captures, with their platforms and labels; the review workflow's matrix)
   config:platforms [--project DIRECTORY] [--config FILE]
        (lists the platforms config.yaml captures; the review workflow's matrix)
   capture:review --base-project DIRECTORY --head-project DIRECTORY (--pull-request FILE | --compare FILE)
-       --output TEMP_DIRECTORY [--config .expo-explore/config.yaml] [--target ID | --platform ios|android] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
+       --output TEMP_DIRECTORY [--config .expo-explore/config.yaml] [--target ID | --platform ios|android|web] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
        (--compare reviews any two commits without a PR: {"origin":"compare","repositoryId","repository","base":{ref,sha},"head":{ref,sha}})
-  capture:baseline --project DIRECTORY --sha COMMIT --output TEMP_DIRECTORY [--config FILE] [--target ID | --platform ios|android] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
+  capture:baseline --project DIRECTORY --sha COMMIT --output TEMP_DIRECTORY [--config FILE] [--target ID | --platform ios|android|web] [--controller agent-device|argent] [--simulator eas|local] [--repack eas|local]
   source:verify --base-project DIRECTORY --head-project DIRECTORY
        --base-sha COMMIT --head-sha COMMIT --output DIRECTORY [--config FILE] [--scope all|changes] [--target ID | --platform ios|android]
   compare --baseline DIRECTORY --current DIRECTORY --output FILE
@@ -94,7 +94,7 @@ const CI = `CI (the installed workflows run these; they manage remote Expo Simul
   ci:pr --pr N [--output FILE] [--app-dir DIRECTORY]
        (resolves the live PR and refuses it unless it is open, from this repository, and by a trusted author)
   ci:compare-refs --project DIRECTORY --base REF --head REF [--output FILE]
-  ci:find-baseline --sha COMMIT [--target ID | --platform ios|android]
+  ci:find-baseline --sha COMMIT [--target ID | --platform ios|android|web]
        (a finished baseline's artifact of the commit, or else the default branch's baseline run still capturing it)
   ci:after-capture --output TEMP_DIRECTORY --checkout DIRECTORY...
        (stops the capture's Expo Simulators sessions and checks capture left each checkout unchanged)

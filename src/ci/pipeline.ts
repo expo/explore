@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { buildVerifiedPlan } from "./verified-plan.js";
 import { sourceRouteNames } from "../source/route-providers/route-id.js";
 import { runCiMap, type CiMapOptions, type CommandRunner } from "../capture/run.js";
-import { runWebCapture, type WebCaptureSurface, type WebCaptureOptions } from "../capture/web/execute.js";
+import { filterApplicableSetup, runWebCapture, type WebBaseline, type WebViewportCaptureResult, type WebCaptureSurface, type WebCaptureOptions } from "../capture/web/execute.js";
 import type { RepackShare } from "../capture/eas-build.js";
 import { resolveColorSchemes, routeIdOfScreen, type ColorScheme } from "../capture/appearance.js";
 import { baseEnvironment } from "../capture/common.js";
@@ -19,7 +19,7 @@ import { abandonSharedBuilds } from "../capture/shared-build.js";
 import { prepareCaptureReview, readCaptureBundle } from "../review/capture-review.js";
 import { quarantineReviewContract } from "../contracts/review-validation.js";
 import { agentCaptureConstraints } from "../capture/agent/source-context.js";
-import { captureArtifactCacheMayMatch, captureRecipeConfig, incompleteCaptureReason, restoreCaptureArtifactCache, writeCaptureArtifactCache } from "./artifact-cache.js";
+import { captureArtifactCacheMayMatch, captureRecipeConfig, incompleteCaptureReason, readCachedFrames, restoreCaptureArtifactCache, writeCaptureArtifactCache } from "./artifact-cache.js";
 import { runCiMapOnWorker } from "./capture-worker.js";
 import { DEFAULT_BASELINE_WAIT_MINUTES, awaitPendingBaseline, type BaselineWaitOptions } from "./baseline-wait.js";
 import { writeCiReportInput, readAppDirectory } from "../report/artifact.js";
@@ -38,6 +38,7 @@ import { createSourceChangeSummaries } from "../source/change-summary.js";
 import { assertNoCaptureHealthIssues, capturedEvidenceInDoubt, partitionCaptureHealthIssues, renderCaptureIssueAnnotation, renderComparisonDiagnosticAnnotation, renderNotesUnavailableAnnotation, renderReviewGapAnnotation, sortedCaptureHealthIssues } from "../capture/health.js";
 import { EXPLORE_PACKAGE, EXPLORE_VERSION, packageBin } from "../shared/package-paths.js";
 import { agentDeviceLauncher, ensureArgentToolServer, ensureController } from "../shared/controller-cache.js";
+import { canonicalJson } from "../shared/canonical-json.js";
 import { silentProgress, type Progress } from "../shared/progress.js";
 import { createTimings, phaseSequence, silentTimings, type RecordedEvent, type Timings } from "../shared/timings.js";
 
@@ -803,6 +804,36 @@ function webCaptureSurfaces(plan: SourceCapturePlan, side: "base" | "head"): Web
   return result;
 }
 
+// Only the selected viewport and the setup actions that actually ran affect a cached web frame.
+// The runtime comes from the fresh Head pass, including the installed browser and Playwright versions.
+function webRecipe(config: ExploreConfig, plan: SourceCapturePlan, side: "base" | "head",
+  target: WebViewportCaptureResult, environment: NodeJS.ProcessEnv) {
+  const { baselineCache: _enabled, viewports: _viewports, browser: _browser, ...web } = config.web ?? {};
+  const setup = filterApplicableSetup(config.setup, webCaptureSurfaces(plan, side));
+  return {
+    inventory: plan.surfaces.map(row => row[`${side}Surface`]).filter(Boolean),
+    profile: target.bundle.profile,
+    toolsCommit: environment.TOOLS_COMMIT || EXPLORE_PACKAGE,
+    config: canonicalJson({ web, setup, parameters: config.parameters, target: target.target, execution: target.execution,
+      readinessSeconds: config.capture.readinessSeconds, image: environment.ImageVersion, platform: process.platform, arch: process.arch }),
+  };
+}
+
+async function restoreWebBaselines(source: string, plan: SourceCapturePlan, config: ExploreConfig,
+  targets: WebViewportCaptureResult[], environment: NodeJS.ProcessEnv, progress: Progress) {
+  const baselines = new Map<string, WebBaseline>();
+  for (const target of targets) {
+    const id = target.target.id;
+    const cached = await readCachedFrames({
+      ...webRecipe(config, plan, "base", target, environment), sourceDirectory: join(source, id),
+      commit: plan.baseSha, selectedIds: plan.baseCaptureSurfaceIds, runtimeProfile: target.bundle.runtimeProfile,
+    });
+    if (cached) baselines.set(id, { ...cached, execution: target.execution });
+    else progress(`${id}: no compatible web baseline, capturing Base`);
+  }
+  return baselines;
+}
+
 /**
  * Web capture/review orchestration: builds and serves each commit once in headless Playwright,
  * captures all configured web viewports (mobile, tablet, desktop) × color schemes in one run,
@@ -846,13 +877,14 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
     if (active) await options.prepareCapture?.();
 
     phases.enter("capture");
+    let baselines = new Map<string, WebBaseline>();
     for (const side of ["head", "base"] as const) {
       stage = `capture-${side}`; state.phase = "capturing"; state.capture.current = side;
       await postComment();
       const surfaces = webCaptureSurfaces(plan, side);
       const buildId = pr.origin === "local" ? `local-${pr.runId}-${side}` : pr.origin === "compare" ? `compare-${options.runId}-${side}` : `pr-${pr.number}-${side}`;
       const captured = await runWebCapture({
-        viewportTargets: allViewportTargets,
+        baselines, viewportTargets: allViewportTargets,
         project: projects[side],
         commit: pr[side].sha,
         config,
@@ -868,6 +900,11 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
         progress: message => progress(`${side}: ${message}`),
         ...(options.signal ? { signal: options.signal } : {}),
       });
+      if (side === "head" && config.web?.baselineCache && environment.EXPLORE_WEB_BASELINE
+        && plan.baseCaptureSurfaceIds.length && surfaces.length) {
+        baselines = await restoreWebBaselines(environment.EXPLORE_WEB_BASELINE, plan, config, captured.targets, environment, progress);
+        state.capture.baseFromCache = baselines.size > 0;
+      }
       const firstCaptured = captured.targets[0];
       if (firstCaptured) {
         state.capture.done[side] = Object.keys(firstCaptured.bundle.images).filter(id => !routeIdOfScreen(id).scheme).length;
@@ -1028,7 +1065,7 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
   }
 }
 
-export async function runBaselineCi(options: { platform?: ExplorePlatform; project: string; sha: string; output: string; config: ExploreConfig; environment?: NodeJS.ProcessEnv; runner?: CommandRunner;
+export async function runBaselineCi(options: { webTargets?: WebCaptureOptions["viewportTargets"]; platform?: ExplorePlatform; project: string; sha: string; output: string; config: ExploreConfig; environment?: NodeJS.ProcessEnv; runner?: CommandRunner;
   /** Every target config.yaml captures, so this baseline takes its target's share of `capture.maxSessions`. */
   targets?: RunTarget[];
   /** The targets with a device pose (foldables), which take the sessions `capture.maxSessions` does not divide evenly. */
@@ -1082,6 +1119,7 @@ async function captureBaseline(options: Parameters<typeof runBaselineCi>[0], env
     const surfaces = webCaptureSurfaces(plan, "head");
     const directory = join(output, "baseline-export");
     const captured = await runWebCapture({
+      ...(options.webTargets ? { viewportTargets: options.webTargets } : {}),
       project: options.project,
       commit: options.sha,
       config: options.config,
@@ -1098,10 +1136,16 @@ async function captureBaseline(options: Parameters<typeof runBaselineCi>[0], env
     });
     phases.enter("report");
     const primary = captured.targets[0]!;
-    const bundle = await readCaptureBundle(primary.outputDirectory);
-    const health = partitionCaptureHealthIssues(sortedCaptureHealthIssues([{ bundle, selectedIds: plan.headCaptureSurfaceIds, side: "head" }]));
+    const health = partitionCaptureHealthIssues(sortedCaptureHealthIssues(captured.targets.map(({ bundle }) =>
+      ({ bundle, selectedIds: plan.headCaptureSurfaceIds, side: "head" as const }))));
     assertNoCaptureHealthIssues(health.integrity);
-    return { directory: primary.outputDirectory, cached: false, captured: Object.keys(bundle.images).length, unavailable: health.unavailable.length, result: captured };
+    let cached = false;
+    if (options.config.web?.baselineCache) for (const target of captured.targets) {
+      const saved = await writeCaptureArtifactCache(target.outputDirectory, webRecipe(options.config, plan, "head", target, environment));
+      if (saved) cached = true;
+      else progress(`${target.target.id}: no reusable web baseline saved`);
+    }
+    return { directory: primary.outputDirectory, cached, captured: Object.keys(primary.bundle.images).length, unavailable: health.unavailable.length, result: captured };
   }
   if (active && !options.useLocalEasSession) requireSecret(environment, "EXPO_TOKEN");
   let usagePhase: AgentUsagePhase = "preflight";

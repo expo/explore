@@ -20,7 +20,8 @@ import { assertDecodedPng } from "../../shared/png-evidence.js";
 import { silentProgress, type Progress } from "../../shared/progress.js";
 import { createTimings } from "../../shared/timings.js";
 import { CONTRACT, type ExploreMap, type RunStatus, type RunTarget, type ViewportSpec } from "../../types.js";
-import { storeAppIcon } from "../app-icon.js";
+import { restoreFrames } from "../restore-frames.js";
+import { loadCachedAppIcon, storeAppIcon } from "../app-icon.js";
 import { mergeSchemeOutcomes, routeIdOfScreen, schemeScreenId, type ColorScheme } from "../appearance.js";
 import { parseControllerOutput } from "../controller-output.js";
 import { assertNoCaptureHealthIssues, captureHealthIssues, partitionCaptureHealthIssues } from "../health.js";
@@ -40,7 +41,16 @@ export type WebCaptureSurface = {
   routeFile?: string;
 };
 
+/** Verified, selected routes for a single viewport. The current head established the browser version. */
+export type WebBaseline = {
+  directory: string;
+  bundle: CaptureBundle;
+  map: ExploreMap;
+  execution: WebRuntimeExecution;
+};
+
 export type WebCaptureOptions = {
+  baselines?: ReadonlyMap<string, WebBaseline>;
   project: string;
   commit: string;
   config: ExploreConfig;
@@ -203,7 +213,7 @@ function selectStableSample(samples: readonly Buffer[]): Buffer {
   return best && best.count > 1 ? best.bytes : last;
 }
 
-function filterApplicableSetup(
+export function filterApplicableSetup(
   setup: readonly CaptureSetupAction[] | undefined,
   surfaces: readonly WebCaptureSurface[],
 ): CaptureSetupAction[] {
@@ -398,7 +408,11 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
   }
 
   const schemes = resolveColorSchemesForWeb(options.config, options.colorSchemes);
-  const active = options.surfaces.length > 0;
+  const remaining = new Map(viewportTargets.map(target => {
+    const reused = options.baselines?.get(target.id)?.bundle.images;
+    return [target.id, options.surfaces.filter(surface => !reused || !Object.hasOwn(reused, surface.id))] as const;
+  }));
+  const active = [...remaining.values()].some(surfaces => surfaces.length > 0);
   const side = options.side ?? "head";
   const environment = options.environment ?? process.env;
   const samplesPerSurface = Math.max(1, Math.floor(options.samplesPerSurface ?? DEFAULT_SAMPLES_PER_SURFACE));
@@ -480,9 +494,11 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
 
     for (const target of viewportTargets) {
       options.signal?.throwIfAborted();
+      const baseline = options.baselines?.get(target.id);
+      const surfaces = remaining.get(target.id)!;
       const browserName = target.browser;
       let browser = browsers.get(browserName);
-      if (active && !browser) {
+      if (surfaces.length && !browser) {
         const launchStart = Date.now();
         say(`launching headless Playwright ${browserName}`);
         browser = await timingRecorder.measure("session-start", () => launchPlaywrightBrowser(browserName));
@@ -500,7 +516,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
       const viewportSpec = toViewportSpec(target);
       const orientation: "portrait" | "landscape" =
         viewportSpec.width > viewportSpec.height ? "landscape" : "portrait";
-      const execution: WebRuntimeExecution = {
+      const execution: WebRuntimeExecution = baseline?.execution ?? {
         provider: "playwright-browser",
         controller: "playwright",
         controllerPackageVersion: PLAYWRIGHT_VERSION,
@@ -540,18 +556,23 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
       const sessionFailures: NonNullable<CaptureBundle["sessionFailures"]> = [];
 
       try {
+        if (baseline) {
+          await restoreFrames(map, mapWorkDir, baseline.map, baseline.directory, baseline.bundle.images);
+          appIconPng ??= await loadCachedAppIcon(baseline.directory, baseline.bundle.appIcon);
+          say(`${target.id}: reused ${baseline.bundle.selectedSurfaceIds.length} route(s) from the web baseline`);
+        }
         await store.initialize(map, false);
 
         for (const [schemeIndex, scheme] of schemes.entries()) {
           options.signal?.throwIfAborted();
-          if (!browser || !origin) break;
+          if (!surfaces.length || !browser || !origin) break;
           const isPrimary = schemeIndex === 0;
           const schemeTimings = { setupMs: 0, surfaces: {} as Record<string, number> };
           targetTimings.schemes[scheme] = schemeTimings;
           const schemeOutcomes: Record<string, CaptureOutcome> = {};
           passOutcomes.push(schemeOutcomes);
 
-          say(`${target.id} (${scheme}): capturing ${options.surfaces.length} surface(s)`);
+          say(`${target.id} (${scheme}): capturing ${surfaces.length} surface(s)`);
 
           let context: BrowserContext | undefined;
           try {
@@ -584,7 +605,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                   { secrets: allSecrets },
                 );
                 if (!isPrimary) sessionFailures.push({ scheme, error: serialized });
-                for (const surface of options.surfaces) {
+                for (const surface of surfaces) {
                   schemeOutcomes[surface.id] = {
                     status: "failed",
                     attempts: 1,
@@ -597,7 +618,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
               }
             }
 
-            for (const surface of options.surfaces) {
+            for (const surface of surfaces) {
               options.signal?.throwIfAborted();
               const surfaceStart = Date.now();
               const { link, missingParams } = resolveSurfaceLink(surface);
@@ -750,7 +771,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
           }
         }
 
-        const outcomes = mergeSchemeOutcomes(passOutcomes, schemes);
+        const outcomes = { ...baseline?.bundle.outcomes, ...mergeSchemeOutcomes(passOutcomes, schemes) };
         if (options.sourceNavigation && navigationGraphMatchesScreens(options.sourceNavigation, map)) {
           map.sourceNavigation = structuredClone(options.sourceNavigation);
         }
@@ -809,7 +830,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
             height: png.readUInt32BE(20),
             capturedAt: observation.capturedAt,
             sourceCommit: options.commit,
-            buildId,
+            buildId: baseline?.bundle.images[observation.screenId]?.buildId ?? buildId,
           };
         }
 

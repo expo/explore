@@ -343,7 +343,7 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
       ...(platform === "web" ? {} : { device: { name: options.device ?? defaultDevice } }),
       exploration: { scope: options.scope ?? "changes" },
       capture: { maxMinutes: 30, maxActions: 500 },
-      ...(platform === "web" ? { report: { preview: { hosting: "github-pages" } } } : {}),
+      ...(platform === "web" ? { web: { baselineCache: false }, report: { preview: { hosting: "github-pages" } } } : {}),
       ...extra,
     });
 
@@ -432,7 +432,7 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
       ...(platform === "web" ? {} : { device: { name: device } }),
       exploration: { scope },
       capture: { maxMinutes: 30, maxActions: 500 },
-      ...(platform === "web" ? { report: { preview: { hosting: "github-pages" } } } : {}),
+      ...(platform === "web" ? { web: { baselineCache: false }, report: { preview: { hosting: "github-pages" } } } : {}),
       ...(Object.keys(parameters).length ? { parameters } : {}),
       ...(agent ? { agent } : {}),
     });

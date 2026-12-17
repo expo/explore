@@ -67,6 +67,8 @@ export type WebConfig = {
   routes?: string[];
   viewports?: Record<string, WebViewportConfig>;
   fullPage?: boolean;
+  /** Reuse verified default-branch captures in GitHub web reviews. Off unless explicitly enabled. */
+  baselineCache?: boolean;
   env?: Record<string, string>;
 };
 
@@ -365,7 +367,7 @@ function viewportConfig(value: unknown, label: string): WebViewportConfig {
 function webConfig(value: unknown): WebConfig | undefined {
   if (value === undefined) return undefined;
   const input = record(value, "web");
-  exactKeys(input, ["framework", "browser", "build", "start", "staticDir", "readyPath", "routes", "viewports", "fullPage", "env"], "web");
+  exactKeys(input, ["framework", "browser", "build", "start", "staticDir", "readyPath", "routes", "viewports", "fullPage", "baselineCache", "env"], "web");
   const framework = input.framework === undefined ? undefined : literal(input.framework, WEB_FRAMEWORKS, "web.framework");
   const browser = input.browser === undefined ? undefined : literal(input.browser, WEB_BROWSERS, "web.browser");
   const build = optionalText(input.build, "web.build", 512);
@@ -394,6 +396,7 @@ function webConfig(value: unknown): WebConfig | undefined {
       viewports[id] = viewportConfig(mapping[id], `web.viewports.${id}`);
     }
   }
+  if (input.baselineCache !== undefined && typeof input.baselineCache !== "boolean") fail("web.baselineCache must be a boolean", "web.baselineCache");
   if (input.fullPage !== undefined && typeof input.fullPage !== "boolean") fail("web.fullPage must be a boolean", "web.fullPage");
   let env: Record<string, string> | undefined;
   if (input.env !== undefined) {
@@ -416,6 +419,7 @@ function webConfig(value: unknown): WebConfig | undefined {
     ...(readyPath !== undefined ? { readyPath } : {}),
     ...(routes !== undefined ? { routes } : {}),
     ...(viewports !== undefined ? { viewports } : {}),
+    ...(input.baselineCache !== undefined ? { baselineCache: input.baselineCache } : {}),
     ...(input.fullPage !== undefined ? { fullPage: input.fullPage } : {}),
     ...(env !== undefined ? { env } : {}),
   };

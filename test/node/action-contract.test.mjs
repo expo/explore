@@ -47,7 +47,7 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   // Web review needs neither EXPO_TOKEN, ffmpeg, nor LLM model secrets, and bundles its static site inside the isolated publish job.
   assert.doesNotMatch(webReviewSource, /EXPO_TOKEN|ffmpeg|OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_WORKSPACE_ID/);
   assert.equal(webReview.jobs.resolve.outputs.pr, "${{ steps.pr.outputs.pr }}");
-  assert.deepEqual(webReview.jobs.capture.permissions, { contents: "read" });
+  assert.deepEqual(webReview.jobs.capture.permissions, { contents: "read", actions: "read" });
   assert.doesNotMatch(JSON.stringify(webReview.jobs.capture), /ci:pr|GITHUB_TOKEN|ci:bundle-site|npx --yes playwright/);
   const webCheckouts = webReview.jobs.capture.steps.filter(step => step.uses?.startsWith("actions/checkout@"));
   assert.deepEqual(webCheckouts.map(step => step.with.ref), ["${{ needs.resolve.outputs.base }}", "${{ needs.resolve.outputs.head }}"]);
@@ -509,4 +509,28 @@ test("the targets job lists the target ids and how many capture jobs run at once
     assert.deepEqual((await run(workflow, checkout, app + "capture:\n  maxSessions: 2\n" + five)).maxParallel, 2, "a starter plan's two");
     assert.deepEqual(await run(workflow, checkout, app), { targets: ["ios"], maxParallel: 1 });
   }
+});
+
+test("web baseline generation and restore are gated by the default branch's opt-in", () => {
+  const { resolve, capture, publish } = webReview.jobs;
+  assert.ok(Object.hasOwn(webReview.on, "push"));
+  assert.match(resolve.if, /github\.event\.repository\.default_branch/);
+  assert.match(resolve.steps.find(step => step.id === "config").with.ref, /github\.event\.repository\.default_branch/);
+  assert.match(resolve.steps.find(step => step.id === "policy").run, /\.baselineCache == true/);
+  const lookup = resolve.steps.find(step => step.id === "baseline");
+  assert.match(lookup.if, /steps\.policy\.outputs\.enabled == 'true'/);
+  assert.match(lookup.run, /ci:find-baseline --platform web/);
+  assert.equal(lookup.env.BASE_SHA, "${{ steps.pr.outputs.base }}");
+  assert.match(capture.if, /needs\.resolve\.outputs\.baseline_cache == 'true'/);
+  const restore = capture.steps.find(step => step.id === "restore");
+  assert.equal(restore.with["artifact-ids"], "${{ needs.resolve.outputs.baseline_id }}");
+  assert.equal(restore.with["run-id"], "${{ needs.resolve.outputs.baseline_run }}");
+  assert.equal(restore["continue-on-error"], true);
+  const run = capture.steps.find(step => step.id === "capture");
+  assert.match(run.env.EXPLORE_WEB_BASELINE, /steps\.restore\.outcome == 'success'/);
+  assert.match(run.run, /capture:baseline --platform web/);
+  const save = capture.steps.find(step => step.with?.name?.startsWith("explore-web-baseline-"));
+  assert.match(save.if, /github\.event_name == 'push'/);
+  assert.equal(save.with["retention-days"], 7);
+  assert.match(publish.if, /github\.event_name != 'push'/);
 });

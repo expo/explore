@@ -104,6 +104,7 @@ test("web setup, doctor, full multi-viewport local review, static Explore site, 
   );
   assert.equal(setupResult.created, true);
   assert.equal(setupResult.config.app.platform, "web");
+  assert.equal(setupResult.config.web.baselineCache, false);
   assert.equal(setupResult.config.navigation.provider, "static-html");
   assert.deepEqual(setupResult.workflows?.written, [".github/workflows/explore-web-review.yml"]);
   assert.equal(setupResult.config.report?.preview?.hosting, "github-pages");
@@ -454,4 +455,78 @@ test("local web review keeps lockfile-free checkouts clean and skips builds for 
   const unchanged = await review();
   assert.ok(unchanged.surfaces.length > 0);
   assert.ok(unchanged.surfaces.every(row => !row.headImage && !row.baseImage));
+});
+
+test("web baseline reuses selected frames across targets and recaptures misses", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "explore-web-baseline-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const base = join(root, "base"), head = join(root, "head"), cache = join(root, "baseline", "baseline-export");
+  const config = {
+    app: { platform: "web" }, navigation: { provider: "static-html" },
+    web: { framework: "static-html", staticDir: ".", baselineCache: true },
+    targets: {
+      phone: { platform: "web", viewport: { width: 390, height: 844 } },
+      wide: { platform: "web", viewport: { width: 1440, height: 900 } },
+    },
+  };
+  const configPath = ".expo-explore/config.yaml";
+  await mkdir(join(base, ".expo-explore"), { recursive: true });
+  git(base, ["init", "-b", "main"]);
+  await writeFile(join(base, configPath), yamlStringify(config));
+  await writeFile(join(base, "index.html"), "<h1>Before</h1>");
+  await writeFile(join(base, "other.html"), "<h1>Unrelated page</h1>");
+  git(base, ["add", "."]);
+  git(base, ["commit", "-m", "base"]);
+  git(root, ["clone", base, head]);
+  await writeFile(join(head, "index.html"), "<h1>After</h1>");
+  git(head, ["commit", "-am", "head"]);
+  const sha = git(base, ["rev-parse", "HEAD"]);
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
+    RUNNER_TEMP: root, GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1", GITHUB_REPOSITORY: "acme/web", GITHUB_REPOSITORY_ID: "42" };
+  function cli(args, extra = {}) {
+    const run = spawnSync(process.execPath, ["dist/cli.js", ...args], { env: { ...env, ...extra }, encoding: "utf8", timeout: 90000 });
+    assert.equal(run.status, 0, run.stderr + run.stdout);
+    return run.stderr;
+  }
+  const read = async (...path) => JSON.parse(await readFile(join(...path), "utf8"));
+  cli(["capture:baseline", "--platform", "web", "--project", base, "--sha", sha, "--output", join(root, "baseline")],
+    { GITHUB_OUTPUT: join(root, "outputs") });
+  assert.match(await readFile(join(root, "outputs"), "utf8"), /cached=true/);
+  const file = join(root, "pr.json");
+  async function review(name, expectedHits) {
+    const output = join(root, name);
+    await writeFile(file, JSON.stringify({ repositoryId: "42", repository: "acme/web", number: 23, title: "Heading",
+      url: "https://github.com/acme/web/pull/23", base: { ref: "main", sha },
+      head: { ref: "feature", sha: git(head, ["rev-parse", "HEAD"]) } }));
+    const log = cli(["capture:review", "--platform", "web", "--base-project", base, "--head-project", head,
+      "--pull-request", file, "--output", output], { EXPLORE_WEB_BASELINE: cache });
+    assert.equal((await read(output, "execution.json")).capture.baseFromCache, expectedHits.length > 0, log);
+    assert.equal(log.match(/building and starting web application/g)?.length, expectedHits.length === 2 ? 1 : 2, log);
+    for (const id of ["phone", "wide"]) {
+      const dir = join(output, "targets", id, "base-export");
+      const bundle = await read(dir, "bundle.json");
+      const baseline = await read(cache, id, "bundle.json");
+      assert.equal(bundle.side, "base");
+      assert.equal(bundle.selectedSurfaceIds.length, 1);
+      assert.equal(Object.keys(bundle.images).length, 2);
+      assert.equal((await read(dir, "screen-map.json")).screens.length, 2);
+      for (const [key, frame] of Object.entries(bundle.images)) {
+        assert.equal(frame.width, config.targets[id].viewport.width);
+        assert.equal(frame.sha256 === baseline.images[key].sha256, frame.width === baseline.images[key].width);
+        assert.equal(frame.capturedAt === baseline.images[key].capturedAt, expectedHits.includes(id), log);
+      }
+    }
+  }
+  await review("hit", ["phone", "wide"]);
+  await writeFile(join(cache, "phone", "cache-metadata.json"), "invalid");
+  await review("partial", ["wide"]);
+  config.targets.wide.viewport.width = 1280;
+  await writeFile(join(head, configPath), yamlStringify(config));
+  git(head, ["commit", "-am", "resize"]);
+  await review("changed-viewport", []);
+  config.targets.wide.viewport.width = 1440;
+  config.web.baselineCache = false;
+  await writeFile(join(head, configPath), yamlStringify(config));
+  git(head, ["commit", "-am", "disable"]);
+  await review("disabled", []);
 });

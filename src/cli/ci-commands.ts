@@ -346,7 +346,7 @@ export async function configTargetList(): Promise<void> {
   // Matrix jobs can select individual targets even when a grouped web capture would be invalid.
   const webBrowsers = [...new Set(targets.filter(target => target.platform === "web")
     .map(target => resolveTargetConfig(config, { target: target.id }).web?.browser ?? "chromium"))];
-  output({ ok: true, targets, ...(webBrowsers.length ? { webBrowsers } : {}),
+  output({ ok: true, targets, ...(webBrowsers.length ? { webBrowsers, baselineCache: config.web?.baselineCache === true } : {}),
     maxParallel: maxParallelTargets(config.capture.maxSessions, targets.length) });
 }
 
@@ -418,6 +418,13 @@ function ciInterrupt(): AbortSignal {
   return controller.signal;
 }
 
+function captureSelection(rawConfig: ExploreConfig, selection: ReturnType<typeof targetSelection>) {
+  // A single web job builds the app once across all named targets and viewports.
+  const webTargets = selection.platform === "web" && !selection.target ? configuredWebViewports(rawConfig) : undefined;
+  const primary = webTargets?.length ? configTargets(rawConfig).find(target => target.platform === "web") : undefined;
+  return { webTargets, targetConfig: resolveTargetConfig(rawConfig, primary ? { target: primary.id } : selection) };
+}
+
 export async function captureReview(): Promise<void> {
   // Refs without the CI flags: a review on this machine, with your own logins (see runLocalReview).
   if (!has("base-project") && !has("head-project") && !has("pull-request") && !has("compare")) return localReview();
@@ -428,10 +435,8 @@ export async function captureReview(): Promise<void> {
   // A release comparison's workflow may still pass --expires-in; ci:deploy says once that report.preview.expiresAfter is ignored.
   if (has("expires-in")) warnIgnoredExpiry("--expires-in");
   const overrides = { scope: flag("scope"), expiresIn: flag("expires-in"), controller: flag("controller"), simulator: flag("simulator"), repack: flag("repack") };
-  // The web workflow captures every named viewport in one job. A specific --target still selects just one.
-  const webTargets = selection.platform === "web" && !selection.target ? configuredWebViewports(rawConfig) : undefined;
-  const primary = webTargets?.length ? configTargets(rawConfig).find(target => target.platform === "web") : undefined;
-  const config = withRunOverrides(resolveTargetConfig(rawConfig, primary ? { target: primary.id } : selection), overrides);
+  const { webTargets, targetConfig } = captureSelection(rawConfig, selection);
+  const config = withRunOverrides(targetConfig, overrides);
   if (has("pull-request") === has("compare")) argumentError("Pass --pull-request FILE for a pull request, or --compare FILE for any two commits.", has("compare") ? "compare" : "pull-request");
   // A matrix job names its target; its artifacts, report and comment section carry the target's id.
   const named = selection.target !== undefined || selection.platform !== undefined;
@@ -455,11 +460,14 @@ export async function captureBaseline(): Promise<void> {
   const project = required("project");
   const rawConfig = await readExploreConfig(project, flag("config") ?? DEFAULT_EXPLORE_CONFIG_PATH);
   const overrides = { controller: flag("controller"), simulator: flag("simulator"), repack: flag("repack") };
-  const config = withRunOverrides(resolveTargetConfig(rawConfig, targetSelection()), overrides);
+  const { webTargets, targetConfig } = captureSelection(rawConfig, targetSelection());
+  const config = withRunOverrides(targetConfig, overrides);
   const timingsPath = timingsPathFor(process.env);
   try {
-    output({ ok: true, ...await runBaselineCi({ platform: config.app.platform, project, sha: required("sha"), output: required("output"), config, targets: configTargets(rawConfig), posedTargets: posedTargets(rawConfig),
-      repackPeers: hostedRepackPeers(rawConfig, config, overrides), progress: stderrProgress(), signal: ciInterrupt(), ...(timingsPath ? { timingsPath } : {}) }) });
+    const result = await runBaselineCi({ webTargets, platform: config.app.platform, project, sha: required("sha"), output: required("output"), config, targets: configTargets(rawConfig), posedTargets: posedTargets(rawConfig),
+      repackPeers: hostedRepackPeers(rawConfig, config, overrides), progress: stderrProgress(), signal: ciInterrupt(), ...(timingsPath ? { timingsPath } : {}) });
+    if (webTargets) await writeStepOutputs(process.env, { cached: String(result.cached) });
+    output({ ok: true, ...result });
   } finally { await appendTimingsSummary().catch(() => false); }
 }
 

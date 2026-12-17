@@ -19,6 +19,14 @@ device:
 `;
 const base = () => ({ app: { bundleId: "com.example.app", easProfile: "explore" }, device: { name: "iPhone 17 Pro" } });
 
+test("web baseline caching requires an explicit boolean opt-in", () => {
+  const config = web => validateExploreConfig({ app: { platform: "web" }, web });
+  assert.equal(config({}).web?.baselineCache ?? false, false);
+  for (const baselineCache of [true, false]) assert.equal(config({ baselineCache }).web.baselineCache, baselineCache);
+  for (const baselineCache of ["true", 1, null]) assert.throws(() => config({ baselineCache }), /web.baselineCache must be a boolean/);
+  assert.throws(() => config({ cache: true }), /unsupported field cache/);
+});
+
 test("normalizes current configuration with deterministic defaults and no version label", () => {
   assert.deepEqual(parseExploreConfig(SOURCE), {
     mode: "deterministic",

@@ -55,7 +55,7 @@ function requiresAgentAcceptance(recipe: Recipe, bundle: CaptureBundle): boolean
 }
 
 /** Checks an export the way a cache entry is checked before it is written or restored: its provenance, profile and frames. */
-export async function validateEvidence(directory: string, bundle: CaptureBundle): Promise<void> {
+export async function validateEvidence(directory: string, bundle: CaptureBundle) {
   const map = await readExportedMap(directory, { checkArtifacts: true });
   const execution = parseRuntimeExecutionContext(JSON.parse(await readFile(join(directory, "execution.json"), "utf8")));
   if (!bundle.runtimeProfile || !/^[a-f0-9]{40}$/.test(bundle.gitCommit)
@@ -95,6 +95,7 @@ export async function validateEvidence(directory: string, bundle: CaptureBundle)
       throw new Error("Capture cache image dimensions do not match the captured image");
     }
   }
+  return map;
 }
 
 async function fileInventory(directory: string, path = ""): Promise<FileRecord[]> {
@@ -177,54 +178,69 @@ export async function captureArtifactCacheMayMatch(options: Recipe & { sourceDir
 }
 
 /** Artifact retention, a partial capture, changed tools/config, or invalid evidence is a cache miss. */
-export async function restoreCaptureArtifactCache(options: Recipe & {
-  sourceDirectory?: string; directory: string; commit: string; selectedIds: string[];
+type CacheSelection = Recipe & {
+  sourceDirectory?: string; commit: string; selectedIds: string[];
   runtimeProfile: CaptureBundle["runtimeProfile"];
   captureContexts?: CaptureBundle["captureContexts"];
-}): Promise<boolean> {
-  if (!options.sourceDirectory || !options.runtimeProfile) return false;
-  let stage: string | undefined;
+};
+
+/** Verify the entire artifact before selecting frames. Web can import them directly into a fresh map. */
+export async function readCachedFrames(options: CacheSelection) {
+  if (!options.sourceDirectory || !options.runtimeProfile) return undefined;
   try {
     const source = await realpath(options.sourceDirectory);
     const raw = await readFile(join(source, METADATA), "utf8");
-    if (Buffer.byteLength(raw) > 2 * 1024 * 1024) return false;
+    if (Buffer.byteLength(raw) > 2 * 1024 * 1024) return undefined;
     const metadata = JSON.parse(raw) as CacheMetadata;
     const { inventory, profile, config, toolsCommit } = options;
     if (metadata.contract !== CONTRACT || metadata.commit !== options.commit
-      || metadata.recipe !== recipeKey({ inventory, profile, config, toolsCommit }) || !Array.isArray(metadata.files)) return false;
+      || metadata.recipe !== recipeKey({ inventory, profile, config, toolsCommit }) || !Array.isArray(metadata.files)) return undefined;
     // Comparing the complete inventory also rejects unlisted extras and missing runtime evidence.
-    if (JSON.stringify(await fileInventory(source)) !== JSON.stringify(metadata.files)) return false;
+    if (JSON.stringify(await fileInventory(source)) !== JSON.stringify(metadata.files)) return undefined;
     for (const file of metadata.files) {
       const path = resolve(source, file.path); const rel = relative(source, path);
       if (isAbsolute(file.path) || !rel || rel === ".." || rel.startsWith(`..${sep}`)
-        || await realpath(path) !== path) return false;
+        || await realpath(path) !== path) return undefined;
     }
     const bundle = await readCaptureBundle(source);
     assertAgentAcceptance(bundle, undefined, { required: options.captureContexts !== undefined || requiresAgentAcceptance(options, bundle) });
     if (bundle.gitCommit !== options.commit || bundle.profile !== profile
       || canonicalJson(bundle.runtimeProfile) !== canonicalJson(options.runtimeProfile)
-      || !options.selectedIds.some(id => hasVerifiedCapture(bundle, id))) return false;
-    await validateEvidence(source, bundle);
-    try { await lstat(options.directory); return false; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    stage = await mkdtemp(`${options.directory}.cache-`);
-    const stagedEvidence = join(stage, "evidence");
-    await cp(source, stagedEvidence, { recursive: true, force: false, errorOnExist: true });
+      || !options.selectedIds.some(id => hasVerifiedCapture(bundle, id))) return undefined;
+    const map = await validateEvidence(source, bundle);
     const reusable = new Set(reusableSurfaceIds(bundle));
     const available = options.selectedIds.filter(id => reusable.has(id)
       && (!options.captureContexts || options.captureContexts[id] && bundle.captureContexts?.[id]
         && canonicalJson(options.captureContexts[id]) === canonicalJson(bundle.captureContexts[id])));
-    if (!available.length) return false;
+    if (!available.length) return undefined;
     // Secondary-appearance frames (`<route>@<scheme>`) travel with their route's verified primary frame.
     const images = Object.fromEntries(Object.entries(bundle.images).filter(([id]) => available.includes(routeIdOfScreen(id).routeId)
       && (routeIdOfScreen(id).scheme === undefined || bundle.outcomes[id] === undefined)));
     const outcomes = Object.fromEntries(available.map(id => [id, bundle.outcomes[id]!]));
-    const captureContexts = bundle.captureContexts ? Object.fromEntries(available.map(id => [id, bundle.captureContexts![id]])) : undefined;
+    const captureContexts = bundle.captureContexts ? Object.fromEntries(available.map(id => [id, bundle.captureContexts![id]!])) : undefined;
     const agentAcceptance = bundle.agentAcceptance ? { policy: bundle.agentAcceptance.policy,
       frames: Object.fromEntries(available.map(id => [id, bundle.agentAcceptance!.frames[id]!])) } : undefined;
     // Only complete routes are restored, so a failed pass of the baseline's is no part of the restored bundle.
-    await writeFile(join(stagedEvidence, "bundle.json"), JSON.stringify({ ...bundle, side: "base", selectedSurfaceIds: available, images, outcomes, sessionFailures: undefined,
-      ...(captureContexts ? { captureContexts } : {}), ...(agentAcceptance ? { agentAcceptance } : {}) }));
+    const selected: CaptureBundle = { ...bundle, side: "base", selectedSurfaceIds: available, images, outcomes,
+      ...(captureContexts ? { captureContexts } : {}), ...(agentAcceptance ? { agentAcceptance } : {}) };
+    delete selected.sessionFailures;
+    return { directory: source, bundle: selected, map };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function restoreCaptureArtifactCache(options: CacheSelection & { directory: string }): Promise<boolean> {
+  const cached = await readCachedFrames(options);
+  if (!cached) return false;
+  let stage: string | undefined;
+  try {
+    try { await lstat(options.directory); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    stage = await mkdtemp(`${options.directory}.cache-`);
+    const stagedEvidence = join(stage, "evidence");
+    await cp(cached.directory, stagedEvidence, { recursive: true, force: false, errorOnExist: true });
+    await writeFile(join(stagedEvidence, "bundle.json"), JSON.stringify(cached.bundle));
     await cp(stagedEvidence, options.directory, { recursive: true, force: false, errorOnExist: true });
     return true;
   } catch {

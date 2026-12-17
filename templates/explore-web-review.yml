@@ -3,6 +3,7 @@
 # so a pull request cannot change the Explore version that captures and publishes its web review.
 name: Expo Explore web review
 on:
+  push:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -18,23 +19,28 @@ env:
   TOOLS: explore-tools/package
   PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
 concurrency:
-  group: explore-web-review-${{ github.event.pull_request.number || inputs.pr }}
+  group: explore-web-review-${{ github.event.pull_request.number || inputs.pr || github.sha }}
   cancel-in-progress: false
 jobs:
   # Resolve and authorize the pull request before checking out or building the web app.
   resolve:
     if: >-
-      github.event_name != 'pull_request_target' ||
-      (github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !github.event.deleted) ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
+      baseline_cache: ${{ steps.policy.outputs.enabled }}
+      baseline_id: ${{ steps.baseline.outputs.id }}
+      baseline_run: ${{ steps.baseline.outputs.run }}
       pr_number: ${{ steps.pr.outputs.pr_number }}
       base: ${{ steps.pr.outputs.base }}
-      head: ${{ steps.pr.outputs.head }}
+      head: ${{ github.event_name == 'push' && github.sha || steps.pr.outputs.head }}
       pr: ${{ steps.pr.outputs.pr }}
     steps:
       - &setup-node
@@ -57,22 +63,66 @@ jobs:
           npm ci --omit=dev --include=optional --ignore-scripts --no-audit --no-fund
       - name: Resolve and authorize the live pull request
         id: pr
+        if: github.event_name != 'push'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: node "$TOOLS/dist/cli.js" ci:pr --pr "$PR_NUMBER" --app-dir "$APP_PROJECT_DIR"
+      # Only the default branch can opt in. An unavailable policy is a cache miss for PRs.
+      - name: Read trusted config
+        id: config
+        continue-on-error: ${{ github.event_name != 'push' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || github.event.repository.default_branch }}
+          path: policy
+          persist-credentials: false
+          sparse-checkout: ${{ env.APP_PROJECT_DIR }}/.expo-explore
+      - name: Check web baseline policy
+        id: policy
+        if: steps.config.outcome == 'success'
+        continue-on-error: ${{ github.event_name != 'push' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$TOOLS/dist/cli.js" config:targets --project "policy/$APP_PROJECT_DIR" > "$RUNNER_TEMP/policy.json"
+          echo "enabled=$(jq -r '.baselineCache == true' "$RUNNER_TEMP/policy.json")" >> "$GITHUB_OUTPUT"
+      - name: Find a trusted web baseline for the exact base commit
+        id: baseline
+        continue-on-error: true
+        timeout-minutes: 1
+        if: github.event_name != 'push' && steps.policy.outputs.enabled == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ steps.pr.outputs.base }}
+        run: node "$TOOLS/dist/cli.js" ci:find-baseline --platform web --sha "$BASE_SHA"
   # Build PR code on a read-only runner using the single trusted PR resolution from resolve.
   # Only the separate publish job can comment or deploy.
   capture:
     needs: resolve
+    if: github.event_name != 'push' || needs.resolve.outputs.baseline_cache == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
       contents: read
+      actions: read
     steps:
       - *setup-node
       - *install-explore
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download optional web baseline
+        id: restore
+        timeout-minutes: 3
+        if: needs.resolve.outputs.baseline_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          artifact-ids: ${{ needs.resolve.outputs.baseline_id }}
+          run-id: ${{ needs.resolve.outputs.baseline_run }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/web-baseline
+      - if: github.event_name != 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: '${{ needs.resolve.outputs.base }}', path: app-base, fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: '${{ needs.resolve.outputs.head }}', path: app-head, fetch-depth: 0, persist-credentials: false }
@@ -102,6 +152,7 @@ jobs:
             npm ci --ignore-scripts --prefix "app-head/$APP_INSTALL_DIR"
           fi
       - name: Write resolved pull request metadata
+        if: github.event_name != 'push'
         env:
           PULL_REQUEST: ${{ needs.resolve.outputs.pr }}
         shell: bash
@@ -110,10 +161,17 @@ jobs:
         id: capture
         env:
           CI: "true"
+          EXPLORE_WEB_BASELINE: ${{ steps.restore.outcome == 'success' && format('{0}/web-baseline', runner.temp) || '' }}
           # App-test secrets: one NAME: line per {{secret:NAME}} input in .expo-explore (expo-explore setup adds them).
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            node "$TOOLS/dist/cli.js" capture:baseline --platform web \
+              --project "$GITHUB_WORKSPACE/app-head/$APP_PROJECT_DIR" --sha "$GITHUB_SHA" \
+              --output "$RUNNER_TEMP/explore-baseline" --config .expo-explore/config.yaml > "$RUNNER_TEMP/baseline-result.json"
+            exit 0
+          fi
           node "$TOOLS/dist/cli.js" capture:review \
             --platform web \
             --base-project "$GITHUB_WORKSPACE/app-base/$APP_PROJECT_DIR" \
@@ -121,7 +179,16 @@ jobs:
             --pull-request "$RUNNER_TEMP/explore-pr.json" \
             --output "$RUNNER_TEMP/explore-review" \
             --config .expo-explore/config.yaml
+      - name: Save verified web baselines
+        if: github.event_name == 'push' && steps.capture.outputs.cached == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: explore-web-baseline-${{ github.sha }}
+          path: ${{ runner.temp }}/explore-baseline/baseline-export
+          retention-days: 7
+          if-no-files-found: error
       - name: Upload web review report artifact
+        if: github.event_name != 'push'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: explore-web-review-${{ github.run_id }}-${{ github.run_attempt }}
@@ -132,7 +199,7 @@ jobs:
   # publish to GitHub Pages (when enabled on the default branch) with GITHUB_TOKEN, and update the sticky PR comment.
   publish:
     needs: [resolve, capture]
-    if: needs.capture.result == 'success' && !cancelled()
+    if: github.event_name != 'push' && needs.capture.result == 'success' && !cancelled()
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     concurrency:
