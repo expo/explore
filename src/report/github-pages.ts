@@ -1,3 +1,6 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { PublicReview } from "../contracts/capture.js";
+import { CiError } from "../shared/ci-errors.js";
 import { spawnSync } from "node:child_process";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +12,44 @@ import { join, relative, resolve, sep } from "node:path";
  */
 export const DEFAULT_PAGES_BRANCH = "gh-pages";
 export const DEFAULT_PAGES_PATH_PREFIX = "explore";
+
+/** Only the trusted resolve job and GitHub runner provide publication coordinates. */
+export function assertPagesRun(reviews: PublicReview[], slug: string, env: NodeJS.ProcessEnv): void {
+  for (const review of reviews) {
+    const pr = review.pullRequest;
+    if (pr.origin === "compare" || pr.origin === "local" || pr.repository !== env.GITHUB_REPOSITORY
+      || pr.repositoryId !== env.GITHUB_REPOSITORY_ID || String(pr.number) !== env.PR_NUMBER || slug !== `pr-${env.PR_NUMBER}`
+      || pr.head.sha !== env.EXPLORE_HEAD_SHA || pr.base.sha !== env.EXPLORE_BASE_SHA
+      || review.runId !== env.GITHUB_RUN_ID || review.runAttempt !== env.GITHUB_RUN_ATTEMPT) {
+      throw new CiError({ code: "REPORT_RUN_MISMATCH", stage: "publication",
+        message: "Web report does not match the resolved pull request, repository, revisions or workflow attempt.",
+        nextAction: "Rerun the complete web review for the current pull request." });
+    }
+  }
+}
+
+/** Automatic-token pushes do not trigger Pages. Request a build and wait for this exact revision. */
+export async function buildPagesRevision(repository: string, commit: string, token: string,
+  transport: typeof fetch = fetch, wait: (ms: number) => Promise<void> = delay): Promise<void> {
+  const builds = `https://api.github.com/repos/${repository}/pages/builds`;
+  const request = async (method: "POST" | "GET") => {
+    const response = await transport(method === "POST" ? builds : `${builds}/latest`, {
+      method, headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      redirect: "error", signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`GitHub Pages build request failed (${response.status}). Check the Pages branch source and pages: write permission.`);
+    return response.json() as Promise<{ commit?: string; status?: string }>;
+  };
+  await request("POST");
+  for (let attempt = 0; attempt < 60; attempt++) {
+    if (attempt) await wait(5000);
+    const build = await request("GET");
+    if (build.commit !== commit) continue;
+    if (build.status === "built") return;
+    if (build.status === "errored") throw new Error(`GitHub Pages failed to build ${commit}.`);
+  }
+  throw new Error(`GitHub Pages did not confirm deployment of ${commit}. Check the configured Pages source branch.`);
+}
 
 const BOT_NAME = "Expo Explore";
 const BOT_EMAIL = "explore@localhost";

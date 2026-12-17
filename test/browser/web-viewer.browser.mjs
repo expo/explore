@@ -194,6 +194,36 @@ test("the target switch moves between Desktop, Tablet and Mobile in place and up
   assert.deepEqual(errors, []);
 });
 
+test("switching web targets refits the map inside the phone's visible area", { timeout: 90_000 }, async t => {
+  const viewport = { width: 390, height: 844 };
+  const { page, errors } = await openSite(t, { viewport, search: "?target=web-mobile" });
+  const chip = page.locator(".collapsed-target");
+  const cards = page.locator(".map-canvas .react-flow__node-screen");
+  const checkFit = async width => {
+    // Wait for both the destination images and the end of the layout transition before measuring.
+    await expect.poll(() => cards.locator('img[data-screenshot-state="ready"]').evaluateAll(images => images.map(image => image.naturalWidth)))
+      .toEqual([width, width]);
+    await expect(page.locator(".map-canvas")).not.toHaveClass(/canvas-(?:camera-initializing|projection-animating|relayout-)/);
+    const header = await frameBox(page, ".left-panel.collapsed");
+    const tabs = await frameBox(page, ".phone-tab-bar");
+    const boxes = await cards.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+    assert.equal(boxes.length, 2);
+    for (const box of boxes) {
+      assert.ok(box.left >= 0 && box.right <= viewport.width, `horizontal bounds ${box.left}–${box.right}`);
+      assert.ok(box.top >= header.y + header.height && box.bottom <= tabs.y, `vertical bounds ${box.top}–${box.bottom}`);
+    }
+  };
+  await checkFit(390);
+  for (const [label, width] of [["Desktop", 1440], ["Mobile", 390]]) {
+    await chip.click();
+    await page.getByRole("menuitemradio", { name: new RegExp(label) }).click();
+    await expect(chip).toContainText(label);
+    await expect(page).toHaveURL(/#\/map$/);
+    await checkFit(width);
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("Flip and Swipe give a wide desktop screenshot the whole width, Split half of it", { timeout: 90_000 }, async t => {
   const { page, errors } = await openSite(t, { search: "?target=web-desktop" });
   await expect(page.locator(".collapsed-target")).toContainText("Desktop");

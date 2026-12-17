@@ -1,7 +1,8 @@
+import "../helpers/web-test-browser.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import test from "node:test";
@@ -277,4 +278,84 @@ test("packaged release installs playwright-core under npm ci --omit=dev --includ
     encoding: "utf8",
   });
   assert.equal(probe.status, 0, `import("playwright-core") failed in production install:\n${probe.stderr}`);
+});
+
+test("web CI captures a PR without comment credentials and rejects another PR before publication", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "explore-web-pr-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const base = join(root, "base"), head = join(root, "head"), output = join(root, "review");
+  await mkdir(join(base, ".expo-explore"), { recursive: true });
+  git(base, ["init", "-b", "main"]);
+  await writeFile(join(base, ".expo-explore/config.yaml"), yamlStringify({
+    ...webFixture("static-html").config, exploration: { scope: "all" },
+  }));
+  await writeFile(join(base, "index.html"), "<h1>Before</h1>");
+  git(base, ["add", "."]);
+  git(base, ["commit", "-m", "base"]);
+  git(root, ["clone", base, head]);
+  await writeFile(join(head, "index.html"), "<h1>After</h1>");
+  git(head, ["commit", "-am", "head"]);
+  const pr = {
+    repositoryId: "42", repository: "acme/web", number: 23, title: "Change the heading",
+    url: "https://github.com/acme/web/pull/23",
+    base: { ref: "main", sha: git(base, ["rev-parse", "HEAD"]) },
+    head: { ref: "feature", sha: git(head, ["rev-parse", "HEAD"]) },
+  };
+  const file = join(root, "pr.json");
+  await writeFile(file, JSON.stringify(pr));
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
+    RUNNER_TEMP: root, GITHUB_RUN_ID: "901", GITHUB_RUN_ATTEMPT: "1", GITHUB_REPOSITORY: pr.repository, GITHUB_REPOSITORY_ID: "42" };
+  const capture = spawnSync(process.execPath, ["dist/cli.js", "capture:review", "--platform", "web", "--base-project", base,
+    "--head-project", head, "--pull-request", file, "--output", output], { env, encoding: "utf8", timeout: 90000 });
+  assert.equal(capture.status, 0, capture.stderr + capture.stdout);
+  const publish = spawnSync(process.execPath, ["dist/cli.js", "ci:deploy-pages", "--repo", base, "--site", root, "--inputs", output,
+    "--slug", "pr-24"], { env: { ...env, PR_NUMBER: "24", EXPLORE_HEAD_SHA: pr.head.sha, EXPLORE_BASE_SHA: pr.base.sha },
+    encoding: "utf8", timeout: 10000 });
+  assert.notEqual(publish.status, 0);
+  assert.match(publish.stderr + publish.stdout, /REPORT_RUN_MISMATCH/);
+
+  // Exercise the complete publish command with a local bare remote and simulated GitHub API.
+  const remote = join(root, "pages.git"), site = join(root, "site");
+  git(root, ["init", "--bare", remote]);
+  git(base, ["remote", "add", "origin", remote]);
+  const bundle = spawnSync(process.execPath, ["dist/cli.js", "ci:bundle-site", "--inputs", output, "--output", site],
+    { env, encoding: "utf8", timeout: 15000 });
+  assert.equal(bundle.status, 0, bundle.stderr + bundle.stdout);
+  const mock = join(root, "github.mjs");
+  await writeFile(mock, String.raw`
+    import { execFileSync } from "node:child_process";
+    import { appendFileSync } from "node:fs";
+    globalThis.fetch = async (url, options) => {
+      const path = new URL(url).pathname;
+      const method = options.method ?? "GET";
+      appendFileSync(process.env.REQUESTS, method + " " + path + "\n");
+      if (path.endsWith("/pulls/23")) return Response.json({
+        state: "open", head: { repo: { full_name: "acme/web" }, ref: "feature", sha: process.env.EXPLORE_HEAD_SHA },
+        base: { sha: process.env.EXPLORE_BASE_SHA },
+      });
+      if (path.endsWith("/pages/builds")) return Response.json({ status: "queued" });
+      if (path.endsWith("/pages/builds/latest")) return Response.json({
+        status: "built", commit: execFileSync("git", ["-C", process.env.REMOTE, "rev-parse", "gh-pages"], { encoding: "utf8" }).trim(),
+      });
+      if (path.endsWith("/issues/23/comments")) return Response.json(method === "GET" ? [] : { id: 1 });
+      throw new Error("Unexpected API path " + path);
+    };
+  `);
+  const requests = join(root, "requests");
+  const deploy = spawnSync(process.execPath, ["--import", mock, "dist/cli.js", "ci:deploy-pages",
+    "--repo", base, "--site", site, "--inputs", output, "--slug", "pr-23"], {
+    env: { ...env, PR_NUMBER: "23", EXPLORE_HEAD_SHA: pr.head.sha, EXPLORE_BASE_SHA: pr.base.sha,
+      GITHUB_TOKEN: "test-only", REQUESTS: requests, REMOTE: remote },
+    encoding: "utf8", timeout: 30000,
+  });
+  assert.equal(deploy.status, 0, deploy.stderr + deploy.stdout);
+  const calls = await readFile(requests, "utf8");
+  assert.deepEqual(calls.trim().split("\n").slice(0, 6), [
+    "GET /repos/acme/web/pulls/23",
+    "POST /repos/acme/web/pages/builds",
+    "GET /repos/acme/web/pages/builds/latest",
+    "GET /repos/acme/web/pulls/23",
+    "GET /repos/acme/web/issues/23/comments",
+    "POST /repos/acme/web/issues/23/comments",
+  ]);
 });

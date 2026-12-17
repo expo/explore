@@ -253,6 +253,61 @@ test("React Router extracts createBrowserRouter object routes and isolates compo
   assert.equal(indexPlan.surfaces.filter((s) => s.status === "modified").length, 4);
 });
 
+test("React Router captures every route for a stylesheet imported only by the app entry", () => {
+  const fixture = WEB_FIXTURES.find((item) => item.id === "react-router");
+  const baseFiles = readDirectorySnapshot(fixture.baseDir);
+  const headFiles = new Map(baseFiles);
+  headFiles.set("src/styles.css", readFileSync(path.join(fixture.headOverlayDir, "src/styles.css"), "utf8"));
+  const { plan } = verifyDeterministicPlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles,
+    headFiles,
+    changedFiles: diffSnapshots(baseFiles, headFiles),
+    platform: "web",
+    navigation: fixture.config.navigation,
+    parameters: fixture.config.parameters,
+  });
+  assert.equal(plan.conservative, false);
+  assert.equal(plan.surfaces.length, fixture.expectedRoutes.length);
+  for (const surface of plan.surfaces) {
+    assert.equal(surface.status, "modified", surface.headSurface.path);
+    assert.deepEqual(surface.reasons, ["Source changed: src/styles.css"]);
+    assert.ok(surface.baseCapture && surface.headCapture);
+  }
+});
+
+test("React Router follows entry CSS imports without sharing leaf styles across routes", () => {
+  const baseFiles = new Map([
+    ["index.html", '<link rel="modulepreload" href="/client/Home.tsx"><script type="module" src="/client/start.tsx"></script>'],
+    ["client/start.tsx", 'import "/client/site.css"; import "./router";'],
+    ["client/site.css", '@import "./theme.css";'],
+    ["client/theme.css", "body { color: blue; }"],
+    ["client/router.tsx", `
+      import { createBrowserRouter } from "react-router-dom";
+      import Home from "./Home";
+      import About from "./About";
+      export const router = createBrowserRouter([{ path: "/", Component: Home }, { path: "/about", Component: About }]);
+    `],
+    ["client/Home.tsx", 'import "./home.css"; export default () => <h1>Home</h1>;'],
+    ["client/home.css", "h1 { color: blue; }"],
+    ["client/About.tsx", "export default () => <h1>About</h1>;"],
+  ]);
+  for (const [file, expected] of [["client/theme.css", ["/", "/about"]], ["client/home.css", ["/"]]]) {
+    const headFiles = new Map(baseFiles);
+    headFiles.set(file, baseFiles.get(file).replace("blue", "red"));
+    const plan = createSourceCapturePlan({
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      baseFiles,
+      headFiles,
+      changedFiles: diffSnapshots(baseFiles, headFiles),
+      platform: "web",
+    });
+    assert.deepEqual(plan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), expected);
+  }
+});
+
 test("React Router extracts JSX <Routes><Route> trees with nested layouts and createRoutesFromElements", () => {
   const files = new Map([
     ["package.json", JSON.stringify({ dependencies: { "react-router": "7.0.0" } })],

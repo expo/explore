@@ -379,10 +379,20 @@ export async function runPublicCi(options: PublicCiOptions) {
   const environment = options.environment ?? process.env;
   const transport = options.transport ?? fetch;
   const now = options.now ?? Date.now;
-  const githubToken = requireSecret(environment, "GITHUB_TOKEN");
   assertRunIdentity(environment);
   const pr = projectPullRequestPresentation(JSON.parse(await readFile(options.pullRequestPath, "utf8")));
   const { projects, output, state } = await prepareCiRun(options, environment, pr);
+  // Web reviews publish from a separate runner. No GitHub credential is needed while executing app code.
+  if (options.config.app.platform === "web") {
+    return runCiReview({ ...options, projects, output, state, presentation: pr, environment,
+      runId: environment.GITHUB_RUN_ID!, runAttempt: environment.GITHUB_RUN_ATTEMPT!,
+      assertCurrentHead: async () => {
+        for (const side of ["base", "head"] as const) assertCheckout(projects[side], pr[side].sha);
+      },
+      postComment: async () => {},
+    });
+  }
+  const githubToken = requireSecret(environment, "GITHUB_TOKEN");
   // One write at a time, each rendering the state when its turn comes: a progress post still in flight can never land
   // after a later phase's post, or the failure's, and undo it.
   let writing = Promise.resolve();
@@ -988,7 +998,7 @@ async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
     }));
 
     phases.enter("report");
-    progress(pr.origin === "compare" || pr.origin === "local" ? "writing the web reports" : "writing the web reports and updating the pull request comment");
+    progress("writing the web reports");
     await assertCurrentHead(); await postComment();
     phases.end();
     timings.record({ type: "finish", outcome: "ok" });

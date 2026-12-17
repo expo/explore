@@ -60,19 +60,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: node "$TOOLS/dist/cli.js" ci:pr --pr "$PR_NUMBER" --app-dir "$APP_PROJECT_DIR"
-  # Capture the web app across its configured viewports in headless Playwright and bundle a static Explore site.
+  # Build PR code on a read-only runner. Only the separate publish job can comment or deploy.
   capture:
     needs: resolve
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
       contents: read
-      actions: read
-      pull-requests: write
-    outputs:
-      pr_number: ${{ steps.pr.outputs.pr_number }}
-      base: ${{ steps.pr.outputs.base }}
-      head: ${{ steps.pr.outputs.head }}
+      pull-requests: read
     steps:
       - *setup-node
       - *install-explore
@@ -111,7 +106,7 @@ jobs:
       - name: Capture web review
         id: capture
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          CI: "true"
           # App-test secrets: one NAME: line per {{secret:NAME}} input in .expo-explore (expo-explore setup adds them).
         shell: bash
         run: |
@@ -142,6 +137,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      pages: write
       actions: read
       pull-requests: write
     steps:
@@ -172,7 +168,9 @@ jobs:
       - name: Publish Explore site to GitHub Pages and update PR comment
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ needs.capture.outputs.pr_number || needs.resolve.outputs.pr_number }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          EXPLORE_BASE_SHA: ${{ needs.resolve.outputs.base }}
+          EXPLORE_HEAD_SHA: ${{ needs.resolve.outputs.head }}
           SITE_ARTIFACT_URL: ${{ steps.site.outputs.artifact-url }}
         shell: bash
         run: |

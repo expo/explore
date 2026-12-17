@@ -46,6 +46,9 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.doesNotMatch(JSON.stringify(review.jobs.report), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
   // Web review needs neither EXPO_TOKEN, ffmpeg, nor LLM model secrets, and bundles its static site inside the isolated publish job.
   assert.doesNotMatch(webReviewSource, /EXPO_TOKEN|ffmpeg|OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_WORKSPACE_ID/);
+  assert.deepEqual(webReview.jobs.capture.permissions, { contents: "read", "pull-requests": "read" });
+  assert.equal(webReview.jobs.capture.steps.find(step => step.id === "capture").env.GITHUB_TOKEN, undefined);
+  assert.equal(webReview.jobs.publish.permissions.pages, "write");
   assert.equal(webReview.jobs.publish.permissions.contents, "write");
   assert.equal(webReview.jobs.publish.permissions["pull-requests"], "write");
   assert.equal(webReview.jobs.publish.concurrency.group, "explore-web-pages-publish");
@@ -55,6 +58,10 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.match(JSON.stringify(webReview.jobs.publish), /ci:bundle-site/);
   const publishStep = webReview.jobs.publish.steps.find(step => step.run?.includes("ci:deploy-pages"));
   assert.ok(publishStep, "publish job must call ci:deploy-pages");
+  assert.equal(publishStep.env.PR_NUMBER, "${{ needs.resolve.outputs.pr_number }}");
+  assert.equal(publishStep.env.EXPLORE_BASE_SHA, "${{ needs.resolve.outputs.base }}");
+  assert.equal(publishStep.env.EXPLORE_HEAD_SHA, "${{ needs.resolve.outputs.head }}");
+  assert.doesNotMatch(JSON.stringify(webReview.jobs.publish), /needs\.capture\.outputs/);
   assert.match(publishStep.run, /--app-dir "\$APP_PROJECT_DIR"/);
 });
 
@@ -81,6 +88,7 @@ test("CI and capture templates use Node 24 without skipping browser coverage or 
   const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
   const artifactSuites = manifest.scripts["test:viewer:artifacts"].match(/test\/browser\/([a-z-]+)\.browser\.mjs/g).map(file => file.slice("test/browser/".length, -".browser.mjs".length));
   assert.deepEqual(ci.jobs["viewer-artifacts"].strategy.matrix.suite, artifactSuites);
+  assert.ok(ci.jobs.unit.steps.some(step => step.uses === "./.github/actions/playwright"));
   assert.deepEqual(ci.jobs.unit.strategy.matrix.shard, [1, 2, 3]);
   assert.equal(ci.jobs.unit.steps.at(-1).run, "node --test --test-shard=${{ matrix.shard }}/3 test/node/*.test.mjs");
   assert.ok(playwright.runs.steps.some(step => step.run === "npx playwright install --with-deps chromium"));

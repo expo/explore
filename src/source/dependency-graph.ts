@@ -11,6 +11,7 @@ export type SourceSnapshot = ReadonlyMap<string, string>;
 const SNAPSHOT_TEXT_FILE = /\.[cm]?[jt]sx?$|\.(?:json|html?|css|scss|mdx)$/i;
 const EXTERNAL_URL = /^(?:https?:|\/\/|data:|mailto:|tel:|javascript:|#)/i;
 const HTML_LOCAL_ASSET_EXT = /\.(?:css|scss|[cm]?[jt]sx?)(?:[?#]|$)/i;
+const STYLESHEET = /\.(?:css|scss)$/i;
 const NEXT_LAYOUT_EXTENSIONS = ["tsx", "ts", "jsx", "js"] as const;
 
 function stripHtmlComments(html: string): string {
@@ -66,6 +67,10 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
   const resolveModule = (importer: string, specifier: string): string | undefined => {
     const clean = specifier.split(/[?#]/)[0]!;
     if (!clean) return undefined;
+    if (platform === "web" && clean.startsWith("/") && !clean.startsWith("//") && STYLESHEET.test(clean)) {
+      const stylesheet = posix.normalize(clean).slice(1);
+      return files.has(stylesheet) ? stylesheet : undefined;
+    }
     const base = resolveTsconfigAlias(alias, clean)
       ?? (clean.startsWith(".") ? posix.normalize(posix.join(posix.dirname(importer), clean))
         : resolveTsconfigBaseUrl(alias, clean));
@@ -130,7 +135,7 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     return candidates.find((candidate) => !/(?:^|\/)surfaces?\.json$/.test(candidate) && files.has(candidate));
   };
 
-  const htmlDependencies = (path: string): string[] => {
+  const htmlDependencies = (path: string, entryOnly = false): string[] => {
     const source = files.get(path);
     if (source === undefined) { unresolved.add(`Missing runtime source: ${path}`); return []; }
     const dependencies: string[] = [];
@@ -140,6 +145,8 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
       const href = readHtmlAttribute(attrs, "href");
       if (!href) continue;
       const rel = (readHtmlAttribute(attrs, "rel") ?? "").toLowerCase();
+      // Preloading a route module or its stylesheet doesn't apply its styles globally.
+      if (entryOnly && !rel.split(/\s+/).includes("stylesheet")) continue;
       if (rel && !/(?:stylesheet|modulepreload|preload)/.test(rel) && !HTML_LOCAL_ASSET_EXT.test(href)) continue;
       const resolved = resolveHtmlAsset(path, href);
       if (resolved) dependencies.push(resolved);
@@ -191,7 +198,7 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
       dependencies.push(...htmlDependencies(path));
       return dependencies;
     }
-    if (/\.(?:css|scss)$/i.test(path)) {
+    if (STYLESHEET.test(path)) {
       dependencies.push(...cssDependencies(path));
       return dependencies;
     }
@@ -235,10 +242,28 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     return dependencies;
   };
 
+  // The browser entry can differ from the router declaration. Share its styles,
+  // but walking its entire JS graph would pull every sibling page into each route.
+  const reactRouterStyles = new Set<string>();
+  if (routes.some(route => route.provider === "react-router")) {
+    const assets = ["index.html", "index.htm", "public/index.html", "public/index.htm"]
+      .filter(path => files.has(path)).flatMap(path => htmlDependencies(path, true));
+    const scripts = assets.filter(path => /\.[cm]?[jt]sx?$/i.test(path));
+    if (!scripts.length) {
+      for (const path of files.keys()) {
+        if (/^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(path)) scripts.push(path);
+      }
+    }
+    for (const path of [...assets, ...scripts.flatMap(imports)]) {
+      if (STYLESHEET.test(path)) reactRouterStyles.add(path);
+    }
+  }
+
   return {
     routes: routes.map((surface) => {
       const visited = new Set<string>();
       const pending = [surface.routeFile, ...surface.sourceFiles];
+      if (surface.provider === "react-router") pending.push(...reactRouterStyles);
       let directory = posix.dirname(surface.routeFile);
       while (directory !== "." && directory !== "/") {
         const suffixes = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""].flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`));

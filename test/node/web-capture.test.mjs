@@ -1,3 +1,4 @@
+import "../helpers/web-test-browser.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -696,6 +697,79 @@ capture:
   assert.equal(preparedReview.review.runtime.controller, "playwright");
   assert.deepEqual(preparedReview.review.runtime.systemRegions, []);
   assert.ok(preparedReview.review.runtime.appIcon);
+});
+
+test("runWebCapture rejects HTTP and client-side redirects but verifies normalized route URLs", async (t) => {
+  const work = await mkdtemp(join(tmpdir(), "explore-web-redirect-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const server = http.createServer((req, res) => {
+    if (req.url === "/account") {
+      return res.writeHead(302, { Location: "/sign-in?token=private-redirect-value" }).end();
+    }
+    if (req.url === "/users/42?tab=recent%20posts") {
+      return res.writeHead(301, { Location: "/users/42/?tab=recent+posts#top" }).end();
+    }
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/settings") {
+      return res.end(`<h1>Sign In</h1><script>
+        requestAnimationFrame(() => history.replaceState(null, "", "/sign-in"));
+      </script>`);
+    }
+    if (req.url === "/tabs?view=account") {
+      // Change the route during DOM snapshot collection, after the initial landing check.
+      return res.end(`<h1>Sign In</h1><script>
+        document.querySelector("h1").getBoundingClientRect = function () {
+          history.replaceState(null, "", "?view=sign-in");
+          return Element.prototype.getBoundingClientRect.call(this);
+        };
+      </script>`);
+    }
+    if (req.url === "/users/42/?tab=recent+posts") return res.end("<h1>Recent Posts</h1>");
+    if (req.url?.startsWith("/sign-in?")) return res.end("<h1>Sign In</h1>");
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const config = parseExploreConfig(`
+app:
+  platform: web
+web:
+  viewports:
+    desktop:
+      width: 1024
+      height: 768
+capture:
+  appearance: light
+`);
+  const result = await runWebCapture({
+    project: work,
+    origin: `http://127.0.0.1:${server.address().port}`,
+    commit: HEAD_SHA,
+    config,
+    surfaces: [
+      { id: "account", pattern: "/account", link: "/account" },
+      { id: "settings", pattern: "/settings", link: "/settings" },
+      { id: "tabs", pattern: "/tabs", link: "/tabs?view=account" },
+      { id: "user", pattern: "/users/:id", link: "/users/:id?tab=recent%20posts", params: { id: "42" } },
+    ],
+    outputDirectory: join(work, "out"),
+    samplesPerSurface: 1,
+  });
+
+  const [target] = result.targets;
+  const bundle = await readCaptureBundle(target.outputDirectory);
+  const map = await readExportedMap(target.outputDirectory, { checkArtifacts: true });
+  assert.equal(target.runStatus, "partial");
+  for (const id of ["account", "settings", "tabs"]) {
+    assert.equal(bundle.outcomes[id].status, "failed");
+    assert.equal(bundle.outcomes[id].landing, "unverified");
+    assert.equal(bundle.outcomes[id].error?.code, "ROUTE_LANDING_MISMATCH");
+  }
+  assert.doesNotMatch(JSON.stringify(bundle), /private-redirect-value/);
+  assert.equal(bundle.outcomes.user.landing, "verified");
+  assert.deepEqual(Object.keys(bundle.images), ["user"]);
+  assert.deepEqual(map.observations.map((obs) => obs.screenId), ["user"]);
 });
 
 test("runWebCapture executes setup actions (open, fill with secret, tap, wait, ready) and isolates failed routes cleanly", async (t) => {

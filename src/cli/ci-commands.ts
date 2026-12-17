@@ -7,7 +7,7 @@ import { runPublicCi, runBaselineCi, runCompareCi } from "../ci/pipeline.js";
 import { exportCiReport, publishCiReportComment, readCiReportInput } from "../report/artifact.js";
 import { collectPlatformReports, deployLocalReports, deployPreview, previewProjectSlug } from "../report/preview-deploy.js";
 import { bundleStaticSite, type StaticSiteReportInput } from "../report/static-site.js";
-import { DEFAULT_PAGES_BRANCH, DEFAULT_PAGES_PATH_PREFIX, publishToGitHubPages } from "../report/github-pages.js";
+import { assertPagesRun, buildPagesRevision, DEFAULT_PAGES_BRANCH, DEFAULT_PAGES_PATH_PREFIX, publishToGitHubPages } from "../report/github-pages.js";
 import { platformSectionMerge, renderPublicComment, reviewChangeCount, reviewDevice } from "../report/pr-comment-body.js";
 import { upsertStickyComment } from "../report/pr-comment.js";
 import { staticSiteLinks, viewerLinks } from "../report/viewer-links.js";
@@ -179,21 +179,12 @@ export async function ciDeployPages(): Promise<void> {
   const branch = flag("branch") ?? trustedPreview?.branch ?? DEFAULT_PAGES_BRANCH;
   const pathPrefix = flag("path-prefix") ?? trustedPreview?.pathPrefix ?? DEFAULT_PAGES_PATH_PREFIX;
   const slug = required("slug");
-  const dryRun = has("dry-run") || !shouldPublishPages;
-  const published = await publishToGitHubPages({
-    repositoryDir: repoDir,
-    siteDirectory: resolve(required("site")),
-    repository: pr.repository,
-    branch,
-    pathPrefix,
-    slug,
-    ...(process.env.GITHUB_TOKEN ? { token: process.env.GITHUB_TOKEN } : {}),
-    dryRun,
-    push: !has("no-push") && !dryRun,
-  });
-  let commentUpdated = false;
-  if (pr.origin !== "compare" && pr.origin !== "local" && process.env.GITHUB_TOKEN?.trim()) {
-    const token = process.env.GITHUB_TOKEN.trim();
+  const dryRun = has("dry-run") || has("no-push") || !shouldPublishPages;
+  const token = process.env.GITHUB_TOKEN?.trim();
+  const commenting = Boolean(token && !has("dry-run") && !has("no-push"));
+  if (commenting || !dryRun) assertPagesRun(loaded.map(item => item.publicReview), slug, process.env);
+  if (!dryRun && !token) throw new Error("GITHUB_TOKEN is required to request and verify a GitHub Pages build.");
+  const verifyCurrent = async () => {
     const response = await fetch(`https://api.github.com/repos/${pr.repository}/pulls/${pr.number}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
       redirect: "error",
@@ -205,12 +196,31 @@ export async function ciDeployPages(): Promise<void> {
         nextAction: "Check GITHUB_TOKEN pull-requests permissions and rerun the publish job." });
     }
     const current = await response.json() as { state?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } }; base?: { sha?: string } };
-    if (current.state !== "open" || current.head?.repo?.full_name !== pr.repository || current.head?.ref !== pr.head.ref) {
+    if (current.state !== "open" || current.head?.repo?.full_name !== pr.repository || current.head?.ref !== pr.head.ref
+      || current.head.sha !== pr.head.sha || current.base?.sha !== pr.base.sha) {
       throw new CiError({ code: "PR_CHANGED", stage: "publication",
         message: "PR closed or changed branches before the web Explore report was published.",
         nextAction: "Run Explore for the current PR head and base before publishing a ready report." });
     }
-    const superseded = current.head?.sha !== pr.head.sha || current.base?.sha !== pr.base.sha;
+  };
+  if (commenting) await verifyCurrent();
+  const published = await publishToGitHubPages({
+    repositoryDir: repoDir,
+    siteDirectory: resolve(required("site")),
+    repository: pr.repository,
+    branch,
+    pathPrefix,
+    slug,
+    ...(token ? { token } : {}),
+    dryRun,
+    push: !dryRun,
+  });
+  let commentUpdated = false;
+  if (commenting && token && pr.origin !== "compare" && pr.origin !== "local") {
+    if (!dryRun) {
+      await buildPagesRevision(pr.repository, published.commit, token);
+      await verifyCurrent();
+    }
     const artifactUrl = flag("artifact-url");
     for (const item of loaded) {
       const target = item.commentState.target ?? item.publicReview.runtime.target;
@@ -230,7 +240,6 @@ export async function ciDeployPages(): Promise<void> {
         phase: "ready" as const,
         links,
         artifactOnly: dryRun,
-        ...(superseded ? { superseded: true } : {}),
         updatedAt: Date.now(),
       };
       const body = renderPublicComment(state, undefined, targetId);

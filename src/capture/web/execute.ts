@@ -159,6 +159,25 @@ function canonicalRouteForSurface(surface: WebCaptureSurface, resolvedLink: stri
   return query ? `${finalPath}?${query}` : finalPath;
 }
 
+function assertWebLanding(page: Page, expected: URL): void {
+  // The response from goto cannot tell us where a client-side router ultimately landed.
+  const actual = new URL(page.url());
+  const path = (url: URL) => url.pathname.replace(/\/+$/, "") || "/";
+  const queryMatches = [...new Set(expected.searchParams.keys())].every((key) =>
+    JSON.stringify(actual.searchParams.getAll(key)) === JSON.stringify(expected.searchParams.getAll(key)),
+  );
+  if (actual.origin === expected.origin && path(actual) === path(expected)
+    && queryMatches && (!expected.hash || actual.hash === expected.hash)) return;
+
+  throw new CiError({
+    code: "ROUTE_LANDING_MISMATCH",
+    stage: "capture",
+    message: `The browser landed on a different route than ${expected.pathname}.`,
+    nextAction: "Check redirects and complete any required sign-in or other setup before capturing this route.",
+    retryable: true,
+  });
+}
+
 function selectStableSample(samples: readonly Buffer[]): Buffer {
   if (samples.length === 0) throw new Error("No screenshot samples were captured");
   if (samples.length === 1) return samples[0]!;
@@ -588,7 +607,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                 continue;
               }
 
-              const targetUrl = new URL(link, origin).href;
+              const targetUrl = new URL(link, origin);
               const pageErrors: string[] = [];
               const onPageError = (err: Error) => {
                 pageErrors.push(redact(err.message || String(err)));
@@ -597,7 +616,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
 
               const tempCaptureDir = await mkdtemp(join(mapWorkDir, ".capture-"));
               try {
-                const response = await page.goto(targetUrl, {
+                const response = await page.goto(targetUrl.href, {
                   waitUntil: "load",
                   timeout: NAVIGATION_TIMEOUT_MS,
                 });
@@ -623,6 +642,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                   });
                 }
 
+                assertWebLanding(page, targetUrl);
                 const samples: Buffer[] = [];
                 for (let sampleIndex = 0; sampleIndex < samplesPerSurface; sampleIndex += 1) {
                   if (sampleIndex > 0) await page.waitForTimeout(BETWEEN_SAMPLE_SETTLE_MS);
@@ -631,6 +651,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                     animations: "disabled",
                     fullPage,
                   });
+                  assertWebLanding(page, targetUrl);
                   assertDecodedPng(shot, `Web capture screenshot (${target.id} ${surface.id})`);
                   samples.push(shot);
                 }
@@ -670,6 +691,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                 const title = surface.title?.trim() || surface.pattern || link || surface.id;
                 const canonicalRoute = canonicalRouteForSurface(surface, link);
 
+                assertWebLanding(page, targetUrl);
                 const transaction = structuredClone(map);
                 const recorded = await recordObservation({
                   store,

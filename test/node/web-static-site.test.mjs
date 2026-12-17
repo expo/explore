@@ -11,7 +11,7 @@ import { exportCiReport, writeCiReportInput } from "../../dist/report/artifact.j
 import { zipReportDirectory } from "../../dist/report/preview-deploy.js";
 import { PREVIEW_MANIFEST_FORMAT, reportFromManifest } from "../../dist/report/preview-manifest.js";
 import { bundleStaticSite, STATIC_SITE_CONTRACT, staticSiteTargetUrl } from "../../dist/report/static-site.js";
-import { githubPagesBaseUrl, publishToGitHubPages, removeFromGitHubPages } from "../../dist/report/github-pages.js";
+import { assertPagesRun, buildPagesRevision, githubPagesBaseUrl, publishToGitHubPages, removeFromGitHubPages } from "../../dist/report/github-pages.js";
 import { previewLinks, staticSiteLinks, viewerLinks } from "../../dist/report/viewer-links.js";
 import { renderWorkflow, WEB_WORKFLOW_FILES, workflowIssues } from "../../dist/ci/workflow-install.js";
 import { parseExploreConfig } from "../../dist/config/explore-config.js";
@@ -595,4 +595,40 @@ report:
   assert.equal(mergedRecords.current["web-desktop"]?.platform, "web");
   assert.match(mergedComment, /Mobile \\\(390×844\\\)/);
   assert.match(mergedComment, /Desktop \\\(1440×900\\\)/);
+});
+
+test("Pages publication binds every viewport to the resolved PR and current workflow attempt", () => {
+  const env = {
+    GITHUB_REPOSITORY: "acme/site", GITHUB_REPOSITORY_ID: "10", PR_NUMBER: "23",
+    EXPLORE_HEAD_SHA: "b".repeat(40), EXPLORE_BASE_SHA: "a".repeat(40),
+    GITHUB_RUN_ID: "901", GITHUB_RUN_ATTEMPT: "2",
+  };
+  const review = {
+    runId: "901", runAttempt: "2",
+    pullRequest: { repository: "acme/site", repositoryId: "10", number: 23, head: { sha: env.EXPLORE_HEAD_SHA }, base: { sha: env.EXPLORE_BASE_SHA } },
+  };
+  assertPagesRun([review], "pr-23", env);
+  for (const key of Object.keys(env)) {
+    assert.throws(() => assertPagesRun([review], "pr-23", { ...env, [key]: "different" }), { code: "REPORT_RUN_MISMATCH" });
+  }
+  const other = { ...review, pullRequest: { ...review.pullRequest, number: 24 } };
+  assert.throws(() => assertPagesRun([review, other], "pr-23", env), { code: "REPORT_RUN_MISMATCH" });
+  assert.throws(() => assertPagesRun([review], "pr-24", env), { code: "REPORT_RUN_MISMATCH" });
+});
+
+test("Pages explicitly builds the pushed revision and waits past stale or pending builds", async () => {
+  const calls = [];
+  const builds = [{ status: "queued" }, { status: "built", commit: "old" }, { status: "building", commit: "new" }, { status: "built", commit: "new" }];
+  const transport = async (url, options) => {
+    calls.push([options.method, url]);
+    assert.equal(options.redirect, "error");
+    return Response.json(builds.shift());
+  };
+  await buildPagesRevision("acme/web", "new", "test", transport, async () => {});
+  assert.deepEqual(calls[0], ["POST", "https://api.github.com/repos/acme/web/pages/builds"]);
+  assert.equal(calls.length, 4);
+  for (const call of calls.slice(1)) assert.deepEqual(call, ["GET", "https://api.github.com/repos/acme/web/pages/builds/latest"]);
+  await assert.rejects(buildPagesRevision("acme/web", "new", "test", async () => new Response(null, { status: 403 })), /403/);
+  await assert.rejects(buildPagesRevision("acme/web", "new", "test", async () => Response.json({ status: "errored", commit: "new" })), /failed to build/);
+  await assert.rejects(buildPagesRevision("acme/web", "new", "test", async () => Response.json({ status: "built", commit: "old" }), async () => {}), /did not confirm/);
 });
