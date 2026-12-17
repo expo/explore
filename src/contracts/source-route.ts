@@ -32,11 +32,6 @@ export type SourceRoute = {
   logicalPath: string;
 };
 
-/** Every name config can use for a route: its id, source route, logical path, or link path with or without its query. */
-export function sourceRouteNames(route: SourceRoute): string[] {
-  return [route.id, route.route, route.logicalPath, ...(route.path ? [route.path, route.path.split("?")[0]!] : [])];
-}
-
 export function validateSourceRoute(value: unknown, label = "source route"): SourceRoute {
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
   assertAllowedKeys(value, ["id", "kind", "route", "routeFile", "sourceFiles", "variant", "title", "path", "parameters", "pathParameters", "redirectTo", "redirectTargets", "provider", "logicalPath"], label);

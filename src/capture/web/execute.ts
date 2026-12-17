@@ -31,6 +31,7 @@ import { collectWebSnapshot, runWebSetupActions, serializeWebSnapshot, type WebS
 
 export type WebCaptureSurface = {
   id: string;
+  routeNames?: readonly string[];
   pattern: string;
   link: string;
   title?: string;
@@ -210,6 +211,7 @@ function filterApplicableSetup(
   const known = new Set<string>();
   for (const surface of surfaces) {
     known.add(surface.id);
+    for (const name of surface.routeNames ?? []) known.add(name);
     known.add(surface.pattern);
     known.add(surface.link);
     known.add(surface.link.split("?", 1)[0]!);

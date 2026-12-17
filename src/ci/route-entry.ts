@@ -3,7 +3,8 @@ import { discoverRoutes } from "../source/route-inventory.js";
 import { readSourceSnapshot } from "../source/dependency-graph.js";
 import { hasConcreteRoutePath } from "../capture/route-capture.js";
 import type { ExploreConfig } from "../config/explore-config.js";
-import { sourceRouteNames, type SourceRoute } from "../contracts/source-route.js";
+import type { SourceRoute } from "../contracts/source-route.js";
+import { sourceRouteIds, sourceRouteNames } from "../source/route-providers/route-id.js";
 import type { NavigationGraph } from "../contracts/navigation-graph.js";
 import { projectPrefix } from "./verified-plan.js";
 
@@ -112,11 +113,13 @@ export function summarizeRouteEntry(routes: readonly SourceRoute[], navigation: 
   const opened = new Set(setup.flatMap(action => action.action === "open" ? [linkPath(action.url)].filter((path): path is string => !!path) : []));
   const required = new Set(setup.flatMap(action => action.requiresRoute ? [action.requiresRoute] : []));
   const exclude = new Set(config.exploration?.exclude ?? []);
-  const known = new Set(routes.flatMap(sourceRouteNames));
+  const known = new Set<string>();
   const keys = new Set<string>();
   const entries = routes.map((route): RouteEntry => {
     const pattern = route.provider === "expo-router" ? expoPattern(route.logicalPath) : route.logicalPath;
-    for (const key of [route.id, route.logicalPath, pattern, ...(route.provider === "react-navigation" ? [route.route] : [])]) keys.add(key);
+    const names = sourceRouteNames(route);
+    for (const name of names) known.add(name);
+    for (const key of [...sourceRouteIds(route), route.logicalPath, pattern, ...(route.provider === "react-navigation" ? [route.route] : [])]) keys.add(key);
     const missing = missingParameters(route);
     const status: RouteEntryStatus = route.kind === "redirect" ? "redirect"
       : hasConcreteRoutePath(route) && (config.app.platform === "web" || config.app.scheme) ? "ready"
@@ -133,8 +136,8 @@ export function summarizeRouteEntry(routes: readonly SourceRoute[], navigation: 
       parameterKey: pattern, missingParameters: missing, guards: [...new Map(guards.map(guard => [JSON.stringify(guard), guard])).values()],
       searchParameters: { unset: (search?.names ?? []).filter(name => !pathNames.has(name) && !configured.has(name)),
         opaque: !!search?.opaque && ![...configured].some(name => !pathNames.has(name)) },
-      openedBySetup: sourceRouteNames(route).some(name => required.has(name)) || !!path && opened.has(path),
-      excluded: sourceRouteNames(route).some(name => exclude.has(name)) };
+      openedBySetup: names.some(name => required.has(name)) || !!path && opened.has(path),
+      excluded: names.some(name => exclude.has(name)) };
   });
   return {
     provider: routes[0]?.provider ?? null,

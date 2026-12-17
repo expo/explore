@@ -8,6 +8,7 @@ import { tsImport } from "tsx/esm/api";
 import { WEB_FIXTURES } from "../fixtures/web-apps/manifest.mjs";
 
 const { discoverRoutes } = await tsImport("../../src/source/route-inventory.ts", import.meta.url);
+const { summarizeRouteEntry } = await tsImport("../../src/ci/route-entry.ts", import.meta.url);
 const { readSourceSnapshot, surfaceDependencies } = await tsImport("../../src/source/dependency-graph.ts", import.meta.url);
 const { createSourceCapturePlan, verifyDeterministicPlan } = await tsImport("../../src/source/capture-plan.ts", import.meta.url);
 const { validateSourceRoutes } = await tsImport("../../src/contracts/source-route.ts", import.meta.url);
@@ -860,12 +861,70 @@ test("an inline React Router screen tracks a reused route component without chan
     ["src/Products.jsx", "export default () => <h1>Products</h1>;"],
     ["src/About.jsx", "export default () => <h1>About</h1>;"],
   ]);
-  const headFiles = new Map(baseFiles).set("src/Products.jsx", "export default () => <h1>Sale</h1>;");
-  const plan = createSourceCapturePlan({
-    baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
-    changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web",
-  });
-  assert.deepEqual(plan.surfaces.filter(row => row.headCapture).map(row => row.headSurface.path).sort(), ["/", "/products"]);
+  const entry = baseFiles.get("src/main.jsx");
+  for (const home of [
+    entry,
+    entry.replace("const Home = () => <main><Products /></main>;",
+      "function Featured() { return <Products />; } const Home = () => <Featured />;"),
+    entry.replace("Component: Home", "element: <Home />"),
+    entry.replace('from "./Products"', 'from "/src/Products.jsx"'),
+  ]) {
+    baseFiles.set("src/main.jsx", home);
+    for (const [file, expected] of [["Products", ["/", "/products"]], ["About", ["/about"]]]) {
+      const headFiles = new Map(baseFiles).set(`src/${file}.jsx`, "export default () => <h1>Sale</h1>;");
+      const plan = createSourceCapturePlan({
+        baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
+        changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web",
+      });
+      assert.deepEqual(plan.surfaces.filter(row => row.status === "modified").map(row => row.headSurface.path).sort(), expected);
+      assert.deepEqual(plan.surfaces.filter(row => row.headCapture).map(row => row.headSurface.path).sort(), expected);
+    }
+  }
+  const separate = new Map(baseFiles).set("src/main.jsx", 'import "./router";').set("src/router.jsx", entry);
+  const routes = discoverRoutes(separate, { platform: "web" }).routes;
+  const home = surfaceDependencies(routes, separate, "web").routes.find(route => route.logicalPath === "/");
+  assert.ok(home.sourceFiles.includes("src/Products.jsx"));
+  assert.ok(!home.sourceFiles.includes("src/About.jsx"));
+});
+
+test("Next.js accepts saved router IDs for parameters and exclusions across a migration", () => {
+  const baseFiles = new Map([
+    ["package.json", JSON.stringify({ dependencies: { next: "*" } })],
+    ["pages/blog/[slug].tsx", "export default () => <main>Old</main>;"],
+  ]);
+  const headFiles = new Map(baseFiles);
+  headFiles.delete("pages/blog/[slug].tsx");
+  headFiles.set("app/blog/[slug]/page.tsx", "export default () => <main>New</main>;");
+  const options = { baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
+    changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web" };
+  // IDs emitted by each router before cross-router pairing.
+  const legacy = ["nextjs-pages-blog-slug-11846c61d895", "nextjs-app-blog-slug-4c8ad0eaa154"];
+  for (const key of legacy) {
+    const parameters = { [key]: { slug: "launch-day" } };
+    const { surfaces } = createSourceCapturePlan({ ...options, parameters });
+    assert.equal(surfaces.length, 1);
+    const [row] = surfaces;
+    assert.equal(row.status, "modified");
+    assert.equal(row.baseSurface.path, "/blog/launch-day");
+    assert.equal(row.headSurface.path, "/blog/launch-day");
+    assert.ok(!legacy.includes(row.id));
+    const excluded = createSourceCapturePlan({ ...options, parameters, exclude: [key] });
+    assert.deepEqual(excluded.excludedSurfaceIds, [row.id]);
+    assert.deepEqual(excluded.baseCaptureSurfaceIds, []);
+    assert.deepEqual(excluded.headCaptureSurfaceIds, []);
+    const summary = summarizeRouteEntry([row.headSurface], excluded.navigation.head, {
+      app: { platform: "web" }, parameters, exploration: { exclude: [key] },
+      setup: [{ action: "open", url: "/start", requiresRoute: key }],
+    });
+    assert.deepEqual(summary.unusedParameterKeys, []);
+    assert.deepEqual(summary.unknownExcludedRoutes, []);
+    assert.deepEqual(summary.unknownSetupRoutes, []);
+    assert.ok(summary.routes[0].excluded && summary.routes[0].openedBySetup);
+    const preferred = createSourceCapturePlan({ ...options, parameters: { ...parameters, [row.id]: { slug: "current" } } });
+    assert.equal(preferred.surfaces[0].headSurface.path, "/blog/current");
+  }
+  assert.deepEqual(createSourceCapturePlan({ ...options, exclude: legacy }).headCaptureSurfaceIds, []);
+  assert.throws(() => createSourceCapturePlan({ ...options, exclude: [legacy[0] + "x"] }), /not source routes/);
 });
 
 test("Next.js keeps one comparison when a page moves between routers", () => {

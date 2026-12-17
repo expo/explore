@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { assertDecodedPng } from "../shared/png-evidence.js";
 import { AGENT_ACCEPTANCE_POLICY, assertAgentAcceptance, validateCapturePlan, type AgentAcceptedFrame, type BundleLaunchCapture, type CaptureBundle } from "../contracts/capture.js";
-import { sourceRouteNames } from "../contracts/source-route.js";
+import { sourceRouteNames } from "../source/route-providers/route-id.js";
 import type { SourceCapturePlan } from "../source/capture-plan.js";
 import { CONTRACT, type ExploreMap, type MobilePlatform, type Platform, type RunStatus, type ViewportSpec } from "../types.js";
 import { ExploreStore, validateMap } from "../map/store.js";

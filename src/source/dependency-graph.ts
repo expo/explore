@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { spawnSync } from "node:child_process";
 import ts from "typescript";
+import { hasReactRouterDeclarations } from "./route-providers/react-router.js";
 import type { SourceChange } from "./git-diff.js";
 import { validateSourceRoutes, type SourceRoute } from "../contracts/source-route.js";
 import { readTsconfigAlias, resolveTsconfigAlias, resolveTsconfigBaseUrl } from "../shared/tsconfig-alias.js";
@@ -283,6 +284,10 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     // route components. Their imports belong to the individual routes below.
     const routeComponents = new Set(routes.flatMap(route => route.sourceFiles));
     const pending = [...scripts, ...assets.filter(path => STYLESHEET.test(path))];
+    // A route table may itself declare a screen, including in a separate router module.
+    for (const file of routeComponents) {
+      if (files.has(file) && hasReactRouterDeclarations(files, file)) pending.push(file);
+    }
     while (pending.length) {
       const path = pending.pop()!;
       if (reactRouterShared.has(path)) continue;
@@ -295,7 +300,9 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
 
   return {
     routes: routes.map((surface) => {
-      const visited = new Set<string>();
+      // The provider includes bindings used by inline components in sourceFiles.
+      // Walking the shell again here would pull in every sibling registration.
+      const visited = new Set<string>(surface.provider === "react-router" ? reactRouterShared : []);
       const pending = [surface.routeFile, ...surface.sourceFiles];
       let directory = posix.dirname(surface.routeFile);
       while (directory !== "." && directory !== "/") {
@@ -326,11 +333,6 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
         if (visited.has(path)) continue;
         visited.add(path);
         pending.push(...imports(path));
-      }
-      // An inline screen can live in the browser entry itself. Walk its own
-      // imports before adding shell files, which stop at registered screens.
-      if (surface.provider === "react-router") {
-        for (const path of reactRouterShared) visited.add(path);
       }
       return { ...surface, sourceFiles: [...visited].sort() };
     }),

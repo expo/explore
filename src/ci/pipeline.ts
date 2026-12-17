@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { buildVerifiedPlan } from "./verified-plan.js";
+import { sourceRouteNames } from "../source/route-providers/route-id.js";
 import { runCiMap, type CiMapOptions, type CommandRunner } from "../capture/run.js";
 import { runWebCapture, type WebCaptureSurface, type WebCaptureOptions } from "../capture/web/execute.js";
 import type { RepackShare } from "../capture/eas-build.js";
@@ -793,6 +794,7 @@ function webCaptureSurfaces(plan: SourceCapturePlan, side: "base" | "head"): Web
     result.push({
       id: source.id,
       pattern: source.logicalPath,
+      routeNames: sourceRouteNames(source),
       link: source.path ?? source.logicalPath,
       routeFile: source.routeFile,
       ...(source.parameters ? { params: source.parameters } : {}),

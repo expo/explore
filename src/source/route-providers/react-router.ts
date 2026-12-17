@@ -147,7 +147,8 @@ export function discoverReactRouterRoutes(
 
   const resolveModule = (importer: string, specifier: string): string | undefined => {
     const cleanSpecifier = specifier.split(/[?#]/)[0]!;
-    const base = resolveTsconfigAlias(alias, cleanSpecifier)
+    const base = cleanSpecifier.startsWith("/") && !cleanSpecifier.startsWith("//")
+      ? posix.normalize(cleanSpecifier).slice(1) : resolveTsconfigAlias(alias, cleanSpecifier)
       ?? (cleanSpecifier.startsWith(".")
         ? posix.normalize(posix.join(posix.dirname(importer), cleanSpecifier)).replace(/^\.\//, "")
         : resolveTsconfigBaseUrl(alias, cleanSpecifier));
@@ -421,9 +422,32 @@ export function discoverReactRouterRoutes(
       if (target && !found.includes(target)) found.push(target);
     };
 
+    // An inline screen shares its module with the route table. Follow only its
+    // references (including local helpers), keeping the declaring file as the leaf.
+    const inlineFiles = (): string[] => {
+      const seen = new Set<ts.Node>();
+      const visit = (current: ts.Node): void => {
+        if (seen.has(current) || ts.isTypeNode(current)) return;
+        seen.add(current);
+        if (ts.isIdentifier(current)) {
+          if ((ts.isPropertyAccessExpression(current.parent) || ts.isPropertyAssignment(current.parent)
+            || ts.isJsxAttribute(current.parent)) && current.parent.name === current) return;
+          const binding = getModule(file)?.imports.get(current.text);
+          if (binding) addUnique(resolveModule(file, binding.module));
+          else {
+            const local = lookupLocal({ file, node: current }, current.text);
+            if (local) visit(local.node);
+          }
+        }
+        ts.forEachChild(current, visit);
+      };
+      visit(unwrapped);
+      return [...found, file];
+    };
+
     if (ts.isIdentifier(unwrapped) || ts.isPropertyAccessExpression(unwrapped)) {
       addUnique(resolveIdentifierComponentFile(file, unwrapped));
-      return found;
+      return found.length ? found : inlineFiles();
     }
 
     const lazyTarget = extractLazyImportFile(file, unwrapped);
@@ -462,7 +486,7 @@ export function discoverReactRouterRoutes(
       }
     };
     visitJsx(unwrapped);
-    return found;
+    return found.length ? found : inlineFiles();
   };
 
   const getObjectProperties = (input: Ref): Map<string, Ref> => {

@@ -4,7 +4,8 @@ import type { SourceChangeSummary } from "./change-summary.js";
 import { hasRuntimeChange, readSourceSnapshot, surfaceDependencies, type SourceSnapshot } from "./dependency-graph.js";
 import { sameCodeIgnoringTrivia } from "./trivia.js";
 import { discoverRoutes, type DiscoverRouteOptions } from "./route-inventory.js";
-import { sourceRouteNames, validateSourceRoutes, type SourceRoute } from "../contracts/source-route.js";
+import { validateSourceRoutes, type SourceRoute } from "../contracts/source-route.js";
+import { sourceRouteNames } from "./route-providers/route-id.js";
 import { navigationCaptureContext, type NavigationGraph } from "../contracts/navigation-graph.js";
 import { canonicalJson as canonicalJSON } from "../shared/canonical-json.js";
 import { CiError } from "../shared/ci-errors.js";
@@ -190,13 +191,21 @@ export function createSourceCapturePlan(options: CapturePlanOptions): SourceCapt
 }
 
 function excludedSurfaceIds(definitions: ReadonlyArray<{ id: string; baseSurface: SourceRoute | null; headSurface: SourceRoute | null }>, exclude: readonly string[]): string[] {
+  if (!exclude.length) return [];
   const names = new Set(exclude);
   const matched = new Set<string>();
-  const ids = definitions.filter(row => [row.baseSurface, row.headSurface].some(route => route && sourceRouteNames(route).some(name => {
-    if (!names.has(name)) return false;
-    matched.add(name);
-    return true;
-  }))).map(row => row.id);
+  const ids = definitions.filter(row => {
+    let excluded = false;
+    for (const route of [row.baseSurface, row.headSurface]) {
+      if (!route) continue;
+      for (const name of sourceRouteNames(route)) {
+        if (!names.has(name)) continue;
+        matched.add(name);
+        excluded = true;
+      }
+    }
+    return excluded;
+  }).map(row => row.id);
   // A misspelled or deleted route would otherwise silently capture again.
   const unknown = exclude.filter(name => !matched.has(name));
   if (unknown.length) throw new CiError({ code: "EXCLUDE_ROUTE_UNKNOWN", stage: "plan",

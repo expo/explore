@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import ts from "typescript";
 import type { SourceRoute } from "../../contracts/source-route.js";
-import { nextRouteId } from "./nextjs-id.js";
+import { nextRouteIds } from "./nextjs-id.js";
 
 export type NextAppRouteOptions = {
   entry?: string;
@@ -65,7 +65,7 @@ function ancestorLayoutFiles(routeFile: string, appDir: string, files: ReadonlyM
 function resolveDynamicPattern(
   pattern: string,
   logicalPath: string,
-  id: string,
+  ids: readonly string[],
   allParameters: Record<string, Record<string, string>> | undefined,
   diagnostics: string[],
 ): {
@@ -73,7 +73,8 @@ function resolveDynamicPattern(
   parameters?: Record<string, string>;
   pathParameters?: Record<string, "required" | "optional">;
 } {
-  const configured = allParameters?.[id] ?? allParameters?.[pattern] ?? allParameters?.[logicalPath];
+  const configured = ids.map(id => allParameters?.[id]).find(value => value !== undefined)
+    ?? allParameters?.[pattern] ?? allParameters?.[logicalPath];
   const pathParameters: Record<string, "required" | "optional"> = {};
   const segmentNames = new Set<string>();
   const resolvedSegments: string[] = [];
@@ -179,10 +180,10 @@ export function discoverNextAppRoutes(
     const collided = (patternCounts.get(pattern) ?? 0) > 1;
     if (collided) diagnostics.push(`Duplicate Next.js App Router route pattern: ${pattern}`);
     const logicalPath = collided ? (rawSegments.length ? `/${rawSegments.join("/")}` : `/${routeFile}`) : pattern;
-    const id = nextRouteId(logicalPath);
-    const resolved = resolveDynamicPattern(pattern, logicalPath, id, options.parameters, diagnostics);
+    const ids = nextRouteIds(logicalPath, "nextjs-app");
+    const resolved = resolveDynamicPattern(pattern, logicalPath, ids, options.parameters, diagnostics);
     routes.push({
-      id,
+      id: ids[0],
       kind: "screen",
       route: resolved.path,
       routeFile,

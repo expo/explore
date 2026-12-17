@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import ts from "typescript";
 import type { SourceRoute } from "../../contracts/source-route.js";
-import { nextRouteId } from "./nextjs-id.js";
+import { nextRouteIds } from "./nextjs-id.js";
 
 export type NextPagesRouteOptions = {
   entry?: string;
@@ -61,7 +61,7 @@ function shellFiles(pagesDir: string, files: ReadonlyMap<string, string>): strin
 function resolveDynamicPattern(
   pattern: string,
   logicalPath: string,
-  id: string,
+  ids: readonly string[],
   allParameters: Record<string, Record<string, string>> | undefined,
   diagnostics: string[],
 ): {
@@ -69,7 +69,8 @@ function resolveDynamicPattern(
   parameters?: Record<string, string>;
   pathParameters?: Record<string, "required" | "optional">;
 } {
-  const configured = allParameters?.[id] ?? allParameters?.[pattern] ?? allParameters?.[logicalPath];
+  const configured = ids.map(id => allParameters?.[id]).find(value => value !== undefined)
+    ?? allParameters?.[pattern] ?? allParameters?.[logicalPath];
   const pathParameters: Record<string, "required" | "optional"> = {};
   const segmentNames = new Set<string>();
   const resolvedSegments: string[] = [];
@@ -176,11 +177,11 @@ export function discoverNextPagesRoutes(
     seenPatterns.set(pattern, routeFile);
 
     const logicalPath = pattern;
-    const id = nextRouteId(logicalPath);
-    const resolved = resolveDynamicPattern(pattern, logicalPath, id, options.parameters, diagnostics);
+    const ids = nextRouteIds(logicalPath, "nextjs-pages");
+    const resolved = resolveDynamicPattern(pattern, logicalPath, ids, options.parameters, diagnostics);
     const sourceFiles = [...new Set([routeFile, ...sharedShell])].sort(compare);
     routes.push({
-      id,
+      id: ids[0],
       kind: "screen",
       route: resolved.path,
       routeFile,
