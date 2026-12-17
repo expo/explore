@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 import { Globe, LoaderCircle, Monitor, Search, Smartphone, Tablet } from "lucide-react";
 import { toast } from "sonner";
 import { ExpoLogo } from "../shared/expo-logo";
-import { Menu } from "../shared/menu";
+import { Menu, type MenuItem } from "../shared/menu";
 import { isPreviewPath, isReportTargetId, isStaticSiteDocument, previewReportsUrl, targetQuery } from "../../utils/artifact-report";
 import { ScreenshotImage } from "../shared/screenshot-image";
 import { artifactUrl } from "../../utils/model";
@@ -42,6 +42,13 @@ export function WebViewportIcon({ kind, className }: { kind: WebViewportKind; cl
 type SiblingReport = { target: string; changes?: number; device?: string };
 /** One report of the run, as the switch offers it. */
 export type SwitchTarget = { id: string; platform: string; label: string };
+
+const viewportDimensions = /\b\d+\s*[×x]\s*\d+\b/i;
+
+function webMenuLabel(label: string, size?: string) {
+  const dimensions = size?.match(viewportDimensions)?.[0];
+  return dimensions && !viewportDimensions.test(label) ? `${label} (${dimensions})` : label;
+}
 
 /**
  * The same review's report for another target: this page's URL with the target swapped (and the artifact id dropped),
@@ -217,6 +224,8 @@ export function AppPill(props: AppPillProps) {
   const run = runTargets(props.map.run);
   const currentTarget = run.targets.find(target => target.id === run.current);
   const targetLabel = currentTarget?.label ?? PLATFORM_NAMES[platform] ?? platform;
+  // Keep the full viewport in the menu and accessible name, leaving room for the app in the header.
+  const chipLabel = platform === "web" ? targetLabel.replace(/\s+\(\d+\s*[×x]\s*\d+\)$/i, "") : targetLabel;
   const targetIcon = (target: SwitchTarget | undefined) => {
     const kind = target ? webViewportKind(target) : platform === "web" ? "web" : undefined;
     return kind ? <WebViewportIcon kind={kind} className="collapsed-platform-icon" /> : undefined;
@@ -287,7 +296,7 @@ export function AppPill(props: AppPillProps) {
       disposed = true;
       observer.disconnect();
     };
-  }, [targetLabel, appearanceCurrent, pullRequest, phone, iconShown]);
+  }, [chipLabel, appearanceCurrent, pullRequest, phone, iconShown]);
   // Platform-named targets (every report from before targets) switch platforms; named targets switch devices.
   const noun = run.targets.every(target => target.id === target.platform) ? "platform" : "device";
   const siblings = run.targets
@@ -305,17 +314,24 @@ export function AppPill(props: AppPillProps) {
     const shortcut = TARGET_NUMBER_KEYS ? SHORTCUTS.targetByNumber[run.targets.indexOf(target)] : undefined;
     return shortcut ? { shortcut: formatShortcut(shortcut) } : {};
   };
-  const platformItems = siblings.length ? run.targets.flatMap(target => {
-    const icon = targetIcon(target);
-    if (target.id === run.current) return [{ kind: "item" as const, label: target.label, ...(icon ? { icon } : {}), description: device || undefined, checked: true, ...numberHint(target), onSelect: () => setPlatformOpen(false) }];
+  const platformItems = siblings.length ? run.targets.flatMap<MenuItem>(target => {
+    const checked = target.id === run.current;
     const sibling = siblings.find(entry => entry.target.id === target.id);
-    return sibling ? [{
-      kind: "item" as const, label: target.label, ...(icon ? { icon } : {}),
+    if (!checked && !sibling) return [];
+    const report = checked ? siblingReports?.find(entry => entry.target === target.id) : sibling?.report;
+    const changes = report?.changes ?? (checked && props.diff ? changeCount : undefined);
+    const count = changes === undefined ? undefined : `${changes} ${changes === 1 ? "change" : "changes"}`;
+    const web = target.platform === "web";
+    const size = checked ? viewportSize ?? report?.device : report?.device;
+    return [{
+      kind: "item", icon: targetIcon(target), checked, ...numberHint(target),
+      label: web ? webMenuLabel(target.label, size) : target.label,
       description: switching?.target === target.id ? "Downloading…"
-        : [sibling.report?.changes === undefined ? undefined : `${sibling.report.changes} ${sibling.report.changes === 1 ? "change" : "changes"}`, sibling.report?.device]
-          .filter(Boolean).join(" · ") || (target.platform === platform ? "Same review, other device" : "Same review, other platform"),
-      checked: false, ...numberHint(target), onSelect: () => openTarget(target.id),
-    }] : [];
+        : web ? count
+        : checked ? device || undefined
+        : [count, report?.device].filter(Boolean).join(" · ") || (target.platform === platform ? "Same review, other device" : "Same review, other platform"),
+      onSelect: () => checked ? setPlatformOpen(false) : openTarget(target.id),
+    }];
   }) : [];
   // A report whose target is not among the run's (a hand-edited one) still lists itself first, checked.
   if (siblings.length && !currentTarget) platformItems.unshift({ kind: "item" as const, label: targetLabel, ...(currentIcon ? { icon: currentIcon } : {}), description: device || undefined, checked: true, onSelect: () => setPlatformOpen(false) });
@@ -387,7 +403,7 @@ export function AppPill(props: AppPillProps) {
                   aria-busy={switching ? true : undefined}
                   onClick={() => setPlatformOpen(open => !open)}>
                   {currentIcon}
-                  <ChipLabel text={targetLabel} />
+                  <ChipLabel text={chipLabel} />
                   {switching
                     ? <LoaderCircle aria-hidden="true" className="collapsed-platform-busy" />
                     : <svg aria-hidden="true" width="8" height="8" viewBox="0 0 8 8"><path d="M1 2.5 4 5.5 7 2.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>}

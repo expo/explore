@@ -13,7 +13,7 @@ const SITE = "/explore/pr-42/";
 const TARGETS = [
   { id: "web-mobile", label: "Mobile", width: 390, height: 844, color: [220, 60, 60] },
   { id: "web-tablet", label: "Tablet", width: 768, height: 1024, color: [60, 160, 60] },
-  { id: "web-desktop", label: "Desktop", width: 1440, height: 900, color: [60, 90, 220] },
+  { id: "web-desktop", label: "Desktop (1440×900)", width: 1440, height: 900, color: [60, 90, 220] },
 ];
 const runTargets = TARGETS.map(({ id, label }) => ({ id, platform: "web", label }));
 
@@ -75,7 +75,7 @@ function siteTarget(target) {
 /** Serve the Viewer's sources as the static site's index.html under SITE, with the site's files beside it. */
 async function openSite(t, { viewport = { width: 1600, height: 1000 }, search = "" } = {}) {
   const site = new Map();
-  const reports = TARGETS.map(target => ({ target: target.id, platform: "web", label: target.label, changes: 1, device: `${target.width}×${target.height}` }));
+  const reports = TARGETS.map((target, changes) => ({ target: target.id, platform: "web", label: target.label, changes, device: `${target.width}×${target.height}` }));
   site.set("reports.json", JSON.stringify(reports));
   for (const target of TARGETS) {
     const { manifest, files } = siteTarget(target);
@@ -138,7 +138,8 @@ test("a static Explore site under a subpath opens its default report without the
   await expect(page.locator(".map-canvas .react-flow__node-screen")).toHaveCount(2);
   // The target chip names the desktop viewport with its device icon.
   const chip = page.locator(".collapsed-target");
-  await expect(chip).toContainText("Desktop");
+  await expect(chip).toHaveText("Desktop");
+  await expect(chip).toHaveAccessibleName(/Desktop \(1440×900\)/);
   await expect(chip.locator('svg[data-viewport="desktop"]')).toHaveCount(1);
 
   // Screens.
@@ -177,6 +178,11 @@ test("the target switch moves between Desktop, Tablet and Mobile in place and up
     await expect(menu).toBeVisible();
     // Each row names its viewport with an icon and the size the site lists.
     await expect(menu.locator('svg[data-viewport]')).toHaveCount(3);
+    for (const [index, target] of TARGETS.entries()) {
+      const row = menu.getByRole("menuitemradio", { name: new RegExp(target.width + "×" + target.height) });
+      await expect(row.locator(".menu-row-description")).toHaveText(["0 changes", "1 change", "2 changes"][index]);
+      assert.deepEqual((await row.innerText()).match(/\d+×\d+/g), [`${target.width}×${target.height}`]);
+    }
     await menu.getByRole("menuitemradio", { name: new RegExp(label) }).or(menu.getByRole("menuitem", { name: new RegExp(label) })).first().click();
     await expect(page).toHaveURL(new RegExp(`[?&]target=${id}(&|#|$)`));
     await expect(chip).toContainText(label);
