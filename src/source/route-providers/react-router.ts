@@ -641,6 +641,7 @@ export function discoverReactRouterRoutes(
   ): void => {
     if (visitedJsxRoutes.has(node)) return;
     visitedJsxRoutes.add(node);
+    routeExpressions.add(node);
     const opening = ts.isJsxElement(node) ? node.openingElement : node;
     const pathAttr = readJsxAttr(file, opening, "path");
     const indexAttr = readJsxAttr(file, opening, "index");
@@ -682,6 +683,9 @@ export function discoverReactRouterRoutes(
     seen.add(marker);
     if (!ts.isObjectLiteralExpression(ref.node)) return;
 
+    // Loaders, actions and other route fields also reference screen modules.
+    // Only references outside the registration can belong to the app shell.
+    routeExpressions.add(ref.node);
     const props = getObjectProperties(ref);
     const segment = readStringLiteral(props.get("path"));
     if (segment?.includes("*")) return;

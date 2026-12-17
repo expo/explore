@@ -280,8 +280,8 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
         if (/^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(path)) scripts.push(path);
       }
     }
-    // Follow the application shell, including providers and banners, only up to the
-    // route components. Their imports belong to the individual routes below.
+    // Stop at screen imports in the route table. An independent shell import of
+    // the same module (for example a title used by a header) is still shared.
     const routeComponents = new Set(routes.flatMap(route => route.sourceFiles));
     const pending = [...scripts, ...assets.filter(path => STYLESHEET.test(path))];
     // A route table may itself declare a screen, including in a separate router module.
@@ -292,8 +292,10 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
       const path = pending.pop()!;
       if (reactRouterShared.has(path)) continue;
       reactRouterShared.add(path);
+      const registersRoutes = files.has(path) && (hasReactRouterDeclarations(files, path)
+        || /\b(?:Component|element|lazy)\s*:/.test(files.get(path)!));
       for (const dependency of imports(path, true)) {
-        if (!routeComponents.has(dependency)) pending.push(dependency);
+        if (!registersRoutes || !routeComponents.has(dependency)) pending.push(dependency);
       }
     }
   }

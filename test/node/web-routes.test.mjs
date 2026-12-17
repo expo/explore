@@ -929,6 +929,41 @@ for (const [name, products, element] of [
   });
 }
 
+test("React Router keeps a colocated loader local while a separate shell shares the inline screen's config", () => {
+  const baseFiles = new Map([
+    ["index.html", '<script type="module" src="/src/main.jsx"></script>'],
+    ["src/main.jsx", `
+      import { RouterProvider } from "react-router-dom";
+      import { router } from "./router";
+      import { title } from "./siteConfig";
+      export const App = () => <><header>{title}</header><RouterProvider router={router} /></>;
+    `],
+    ["src/router.jsx", `
+      import { createBrowserRouter } from "react-router-dom";
+      import { Products, loader } from "./Products";
+      import { title } from "./siteConfig";
+      const Home = () => <main>{title}</main>;
+      export const router = createBrowserRouter([
+        { path: "/", Component: Home },
+        { path: "/products", Component: Products, loader },
+      ]);
+    `],
+    ["src/Products.jsx", "export const Products = () => <h1>Products</h1>; export const loader = () => null;"],
+    ["src/siteConfig.ts", 'export const title = "Summer";'],
+  ]);
+  for (const [file, before, after, expected] of [
+    ["src/Products.jsx", ">Products<", ">Sale<", ["/products"]],
+    ["src/siteConfig.ts", "Summer", "Winter", ["/", "/products"]],
+  ]) {
+    const headFiles = new Map(baseFiles).set(file, baseFiles.get(file).replace(before, after));
+    const plan = createSourceCapturePlan({
+      baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
+      changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web",
+    });
+    assert.deepEqual(plan.surfaces.filter(row => row.headCapture).map(row => row.headSurface.path).sort(), expected, file);
+  }
+});
+
 test("Next.js accepts saved router IDs for parameters and exclusions across a migration", () => {
   const baseFiles = new Map([
     ["package.json", JSON.stringify({ dependencies: { next: "*" } })],
