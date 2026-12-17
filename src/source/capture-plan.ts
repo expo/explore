@@ -46,7 +46,7 @@ export type SourceCapturePlan = {
 
 // App-wide inputs that no route imports: package/lock files, Expo and bundler config, the Expo Build
 // profile, bundled environment files, and style tooling config.
-const globalFiles = /^(?:package\.json|(?:package-lock|npm-shrinkwrap)\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|app\.config\.[cm]?[jt]s|(?:babel|metro|tailwind|postcss)\.config\.[cm]?[jt]s|react-native\.config\.[cm]?js|eas\.json|\.env(?:\.[^/]+)?|tsconfig[^/]*\.json)$/;
+const globalFiles = /^(?:package\.json|(?:package-lock|npm-shrinkwrap)\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|app\.json|app\.config\.[cm]?[jt]s|(?:src\/)?app\/\+html\.[cm]?[jt]sx?|(?:next|vite|webpack|react-router|babel|metro|tailwind|postcss)\.config\.[cm]?[jt]s|react-native\.config\.[cm]?js|eas\.json|\.env(?:\.[^/]+)?|tsconfig[^/]*\.json)$/;
 // npm runs these during install; Expo Build runs its eas-build-* hooks.
 const buildScripts = /^(?:(?:pre|post)?(?:install|prepare)|prepublish|eas-build-.+)$/;
 
@@ -137,7 +137,17 @@ export function createSourceCapturePlan(options: CapturePlanOptions): SourceCapt
   const conservative = externalRuntimeChange || hasRuntimeChange(changes) && unresolved.length > 0;
   const entries = new Set([entryFile(options.baseFiles.get("package.json")), entryFile(options.headFiles.get("package.json"))]
     .flatMap(main => main ? [main, ...["tsx", "ts", "jsx", "js"].map(ext => `${main}.${ext}`)] : []));
-  const global = [...changedPaths].filter(path => (globalFiles.test(path) || entries.has(path))
+  const providers = new Set([...baseRoutes, ...headRoutes].map(route => route.provider));
+  const isStaticHtml = providers.size > 0 && [...providers].every(provider => provider === "static-html");
+  const isSpaProvider = [...providers].some(provider => provider === "react-router" || provider === "web-spa" || provider === "react-navigation");
+  const isWebApp = options.platform === "web" || [...providers].some(provider => provider !== "expo-router" && provider !== "react-navigation");
+  const isGlobalPath = (path: string): boolean => {
+    if (globalFiles.test(path) || entries.has(path)) return true;
+    if (isWebApp && !isStaticHtml && /^public\//.test(path)) return true;
+    if (isSpaProvider && /^index\.html?$/i.test(path)) return true;
+    return false;
+  };
+  const global = [...changedPaths].filter(path => isGlobalPath(path)
     && !(path === "package.json" && scriptsOnlyChange(options.baseFiles.get(path), options.headFiles.get(path), [options.baseFiles.get("eas.json"), options.headFiles.get("eas.json")]))).sort();
   const baseById = new Map(base.routes.map(route => [route.id, route]));
   const headById = new Map(head.routes.map(route => [route.id, route]));

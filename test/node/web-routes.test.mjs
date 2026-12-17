@@ -1,0 +1,627 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { tsImport } from "tsx/esm/api";
+import { WEB_FIXTURES } from "../fixtures/web-apps/manifest.mjs";
+
+const { discoverRoutes } = await tsImport("../../src/source/route-inventory.ts", import.meta.url);
+const { readSourceSnapshot, surfaceDependencies } = await tsImport("../../src/source/dependency-graph.ts", import.meta.url);
+const { createSourceCapturePlan, verifyDeterministicPlan } = await tsImport("../../src/source/capture-plan.ts", import.meta.url);
+const { validateSourceRoutes } = await tsImport("../../src/contracts/source-route.ts", import.meta.url);
+const { validateNavigationGraph } = await tsImport("../../src/contracts/navigation-graph.ts", import.meta.url);
+
+const BASE_SHA = "a".repeat(40);
+const HEAD_SHA = "b".repeat(40);
+
+function readDirectorySnapshot(rootDir, overlayDir) {
+  const files = new Map();
+  const walk = (dir, prefix = "") => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (["node_modules", ".next", "dist", "build", ".git"].includes(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(full, rel);
+      else files.set(rel, readFileSync(full, "utf8"));
+    }
+  };
+  walk(rootDir);
+  if (overlayDir) walk(overlayDir);
+  return files;
+}
+
+function diffSnapshots(baseFiles, headFiles) {
+  const changes = [];
+  for (const [file, headText] of headFiles) {
+    if (!baseFiles.has(file)) changes.push({ status: "added", path: file });
+    else if (baseFiles.get(file) !== headText) changes.push({ status: "modified", path: file });
+  }
+  for (const file of baseFiles.keys()) {
+    if (!headFiles.has(file)) changes.push({ status: "removed", path: file });
+  }
+  return changes.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+test("Next.js App Router discovers pages, strips route groups, ignores special folders, resolves params, and attaches layouts/templates", () => {
+  const files = new Map([
+    ["package.json", JSON.stringify({ dependencies: { next: "15.0.0", react: "19.0.0" } })],
+    ["src/app/layout.tsx", `import "./globals.css"; export default function Root({ children }) { return children; }`],
+    ["src/app/globals.css", `@import "./tokens.css"; body { margin: 0; }`],
+    ["src/app/tokens.css", `:root { --accent: blue; }`],
+    ["src/app/page.tsx", `import Link from "next/link"; export default () => <Link href="/pricing">Pricing</Link>;`],
+    ["src/app/(marketing)/layout.tsx", `export default function MarketingLayout({ children }) { return children; }`],
+    ["src/app/(marketing)/template.tsx", `export default function MarketingTemplate({ children }) { return children; }`],
+    ["src/app/(marketing)/pricing/page.tsx", `export default () => <a href="/dashboard/acme">Dashboard</a>;`],
+    ["src/app/dashboard/[team]/page.tsx", `export default () => <main>Dashboard</main>;`],
+    ["src/app/docs/[...slug]/page.mdx", `# Docs\n`],
+    ["src/app/shop/[[...filters]]/page.tsx", `export default () => <main>Shop</main>;`],
+    ["src/app/_components/page.tsx", `export default () => null;`],
+    ["src/app/@modal/login/page.tsx", `export default () => null;`],
+    ["src/app/(.)photo/[id]/page.tsx", `export default () => null;`],
+    ["src/app/(..)settings/page.tsx", `export default () => null;`],
+    ["src/app/(...)help/page.tsx", `export default () => null;`],
+    ["src/app/api/health/route.ts", `export function GET() { return new Response("ok"); }`],
+    ["src/app/api/page.tsx", `export default () => null;`],
+    ["src/app/loading.tsx", `export default () => null;`],
+  ]);
+
+  const raw = discoverRoutes(files, { platform: "web" });
+  assert.equal(raw.routes.every((r) => r.provider === "nextjs-app"), true);
+  assert.deepEqual(
+    raw.routes.map((r) => r.logicalPath).sort(),
+    ["/", "/dashboard/[team]", "/docs/[...slug]", "/pricing", "/shop/[[...filters]]"],
+  );
+  assert.equal(raw.routes.find((r) => r.logicalPath === "/shop/[[...filters]]").path, "/shop");
+  assert.ok(raw.diagnostics.some((d) => d.includes("parameter team")));
+  assert.ok(raw.diagnostics.some((d) => d.includes("parameter slug")));
+  assert.equal(raw.diagnostics.some((d) => d.includes("parameter filters")), false);
+
+  const filled = discoverRoutes(files, {
+    platform: "web",
+    parameters: {
+      "/dashboard/[team]": { team: "acme" },
+      "/docs/[...slug]": { slug: "guides/getting started" },
+      "/shop/[[...filters]]": { filters: "shoes/running" },
+    },
+  });
+  assert.deepEqual(raw.routes.map((r) => r.id), filled.routes.map((r) => r.id));
+  assert.equal(filled.routes.find((r) => r.logicalPath === "/dashboard/[team]").path, "/dashboard/acme");
+  assert.equal(filled.routes.find((r) => r.logicalPath === "/docs/[...slug]").path, "/docs/guides/getting%20started");
+  assert.equal(filled.routes.find((r) => r.logicalPath === "/shop/[[...filters]]").path, "/shop/shoes/running");
+  assert.deepEqual(filled.routes.find((r) => r.logicalPath === "/dashboard/[team]").pathParameters, { team: "required" });
+  assert.deepEqual(filled.routes.find((r) => r.logicalPath === "/shop/[[...filters]]").pathParameters, { filters: "optional" });
+
+  const pricing = filled.routes.find((r) => r.logicalPath === "/pricing");
+  assert.deepEqual(pricing.sourceFiles, [
+    "src/app/(marketing)/layout.tsx",
+    "src/app/(marketing)/pricing/page.tsx",
+    "src/app/(marketing)/template.tsx",
+    "src/app/layout.tsx",
+  ]);
+
+  // Dependency graph follows CSS imports through RootLayout -> globals.css -> tokens.css.
+  const deps = surfaceDependencies(filled.routes, files, "web");
+  assert.deepEqual(deps.unresolved, []);
+  const pricingWithDeps = deps.routes.find((r) => r.logicalPath === "/pricing");
+  assert.ok(pricingWithDeps.sourceFiles.includes("src/app/globals.css"));
+  assert.ok(pricingWithDeps.sourceFiles.includes("src/app/tokens.css"));
+
+  // Navigation edges extracted from <Link href> and <a href>.
+  const byId = new Map(filled.routes.map((r) => [r.id, r.logicalPath]));
+  const edges = filled.navigation.edges.map((e) => `${byId.get(e.from)} -> ${byId.get(e.to)} (${e.kind})`).sort();
+  assert.deepEqual(edges, [
+    "/ -> /pricing (push)",
+    "/pricing -> /dashboard/[team] (navigate)",
+  ]);
+  validateSourceRoutes(filled.routes);
+  validateNavigationGraph(filled.navigation, filled.routes.map((r) => r.id));
+});
+
+test("Next.js Pages Router discovers pages, ignores api/system files, attaches _app/_document, and extracts router.push edges", () => {
+  const files = new Map([
+    ["next.config.mjs", `export default {};`],
+    ["pages/_app.tsx", `import "../styles/globals.css"; export default function App({ Component, pageProps }) { return <Component {...pageProps} />; }`],
+    ["pages/_document.tsx", `export default function Document() { return null; }`],
+    ["pages/_error.tsx", `export default () => null;`],
+    ["pages/404.tsx", `export default () => null;`],
+    ["pages/500.tsx", `export default () => null;`],
+    ["pages/api/users.ts", `export default function handler() {}`],
+    ["pages/index.tsx", `import { useRouter } from "next/router"; export default function Home() { const router = useRouter(); return <button onClick={() => router.push("/about")}>About</button>; }`],
+    ["pages/about.tsx", `import Link from "next/link"; export default () => <Link href="/blog/launch-day">Post</Link>;`],
+    ["pages/blog/[slug].tsx", `export default () => <article>Post</article>;`],
+    ["styles/globals.css", `body { font-family: sans-serif; }`],
+  ]);
+
+  const inventory = discoverRoutes(files, {
+    platform: "web",
+    parameters: { "/blog/[slug]": { slug: "launch-day" } },
+  });
+  assert.equal(inventory.routes.every((r) => r.provider === "nextjs-pages"), true);
+  assert.deepEqual(
+    inventory.routes.map((r) => [r.logicalPath, r.path]).sort((a, b) => a[0].localeCompare(b[0])),
+    [["/", "/"], ["/about", "/about"], ["/blog/[slug]", "/blog/launch-day"]],
+  );
+  for (const route of inventory.routes) {
+    assert.ok(route.sourceFiles.includes("pages/_app.tsx"));
+    assert.ok(route.sourceFiles.includes("pages/_document.tsx"));
+  }
+  const deps = surfaceDependencies(inventory.routes, files, "web");
+  assert.deepEqual(deps.unresolved, []);
+  for (const route of deps.routes) {
+    assert.ok(route.sourceFiles.includes("styles/globals.css"));
+  }
+
+  const byId = new Map(inventory.routes.map((r) => [r.id, r.logicalPath]));
+  const edges = inventory.navigation.edges.map((e) => `${byId.get(e.from)} -> ${byId.get(e.to)} (${e.kind})`).sort();
+  assert.deepEqual(edges, [
+    "/ -> /about (push)",
+    "/about -> /blog/[slug] (push)",
+  ]);
+});
+
+test("React Router extracts createBrowserRouter object routes and isolates component impact per route", () => {
+  const files = new Map([
+    ["package.json", JSON.stringify({ dependencies: { "react-router-dom": "7.0.0" } })],
+    ["index.html", `<!doctype html><html><body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body></html>`],
+    ["src/main.jsx", `import { RouterProvider } from "react-router-dom"; import { router } from "./router.jsx"; export default () => <RouterProvider router={router} />;`],
+    ["src/router.jsx", `
+      import { createBrowserRouter } from "react-router-dom";
+      import Layout from "./routes/Layout.jsx";
+      import Home from "./routes/Home.jsx";
+      import Products from "./routes/Products.jsx";
+      import ProductDetail from "./routes/ProductDetail.jsx";
+      import Settings from "./routes/Settings.jsx";
+      import NotFound from "./routes/NotFound.jsx";
+      const childRoutes = [
+        { index: true, element: <Home /> },
+        { path: "products", element: <Products /> },
+        { path: "products/:id", Component: ProductDetail },
+        { path: "settings/:tab?", element: <Settings /> },
+        { path: "*", element: <NotFound /> },
+      ];
+      export const router = createBrowserRouter([{ path: "/", element: <Layout />, children: childRoutes }]);
+    `],
+    ["src/routes/Layout.jsx", `import { Outlet } from "react-router-dom"; export default () => <main><Outlet /></main>;`],
+    ["src/routes/Home.jsx", `import { Link } from "react-router-dom"; export default () => <Link to="/products">Products</Link>;`],
+    ["src/routes/Products.jsx", `import { useNavigate } from "react-router-dom"; export default () => { const navigate = useNavigate(); return <button onClick={() => navigate("/products/starter")}>Go</button>; };`],
+    ["src/routes/ProductDetail.jsx", `export default () => <h1>Detail</h1>;`],
+    ["src/routes/Settings.jsx", `export default () => <h1>Settings</h1>;`],
+    ["src/routes/NotFound.jsx", `export default () => <h1>404</h1>;`],
+  ]);
+
+  const inventory = discoverRoutes(files, {
+    platform: "web",
+    parameters: { "/products/:id": { id: "starter" } },
+  });
+  assert.equal(inventory.routes.every((r) => r.provider === "react-router"), true);
+  assert.deepEqual(
+    inventory.routes.map((r) => [r.logicalPath, r.path, r.routeFile]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ["/", "/", "src/routes/Home.jsx"],
+      ["/products", "/products", "src/routes/Products.jsx"],
+      ["/products/:id", "/products/starter", "src/routes/ProductDetail.jsx"],
+      ["/settings/:tab?", "/settings", "src/routes/Settings.jsx"],
+    ],
+  );
+  // Wildcard "*" catch-all route is excluded cleanly.
+  assert.equal(inventory.routes.some((r) => r.logicalPath.includes("*")), false);
+
+  // Editing Products.jsx impacts ONLY /products (not /settings).
+  const headFiles = new Map(files);
+  headFiles.set("src/routes/Products.jsx", `import { useNavigate } from "react-router-dom"; export default () => { const navigate = useNavigate(); return <button onClick={() => navigate("/products/starter")}>Browse</button>; };`);
+  const plan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: files,
+    headFiles,
+    changedFiles: [{ status: "modified", path: "src/routes/Products.jsx" }],
+    platform: "web",
+    parameters: { "/products/:id": { id: "starter" } },
+  });
+  const modified = plan.surfaces.filter((s) => s.status === "modified").map((s) => s.headSurface.logicalPath);
+  assert.deepEqual(modified, ["/products"]);
+  assert.equal(plan.surfaces.find((s) => s.headSurface.path === "/settings").headCapture, false);
+
+  // Editing Layout.jsx impacts ALL 4 routes.
+  const layoutHead = new Map(files);
+  layoutHead.set("src/routes/Layout.jsx", `import { Outlet } from "react-router-dom"; export default () => <div className="shell"><Outlet /></div>;`);
+  const layoutPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: files,
+    headFiles: layoutHead,
+    changedFiles: [{ status: "modified", path: "src/routes/Layout.jsx" }],
+    platform: "web",
+    parameters: { "/products/:id": { id: "starter" } },
+  });
+  assert.equal(layoutPlan.surfaces.filter((s) => s.status === "modified").length, 4);
+
+  // Editing index.html in an SPA provider (react-router) expands to all routes.
+  const indexHead = new Map(files);
+  indexHead.set("index.html", `<!doctype html><html><head><title>Updated</title></head><body><div id="root"></div></body></html>`);
+  const indexPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: files,
+    headFiles: indexHead,
+    changedFiles: [{ status: "modified", path: "index.html" }],
+    platform: "web",
+    parameters: { "/products/:id": { id: "starter" } },
+  });
+  assert.equal(indexPlan.surfaces.filter((s) => s.status === "modified").length, 4);
+});
+
+test("React Router extracts JSX <Routes><Route> trees with nested layouts and createRoutesFromElements", () => {
+  const files = new Map([
+    ["package.json", JSON.stringify({ dependencies: { "react-router": "7.0.0" } })],
+    ["src/App.tsx", `
+      import { BrowserRouter, Routes, Route } from "react-router";
+      import Shell from "./Shell";
+      import Home from "./pages/Home";
+      import Team from "./pages/Team";
+      export default function App() {
+        return (
+          <BrowserRouter>
+            <Routes>
+              <Route path="/" element={<Shell />}>
+                <Route index element={<Home />} />
+                <Route path="teams">
+                  <Route path=":teamId" element={<Team />} />
+                </Route>
+                <Route path="*" element={<div>Missing</div>} />
+              </Route>
+            </Routes>
+          </BrowserRouter>
+        );
+      }
+    `],
+    ["src/Shell.tsx", `export default function Shell() { return null; }`],
+    ["src/pages/Home.tsx", `export default function Home() { return null; }`],
+    ["src/pages/Team.tsx", `export default function Team() { return null; }`],
+  ]);
+
+  const inventory = discoverRoutes(files, {
+    platform: "web",
+    parameters: { "/teams/:teamId": { teamId: "core" } },
+  });
+  assert.equal(inventory.routes.every((r) => r.provider === "react-router"), true);
+  assert.deepEqual(
+    inventory.routes.map((r) => [r.logicalPath, r.path, r.routeFile]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ["/", "/", "src/pages/Home.tsx"],
+      ["/teams/:teamId", "/teams/core", "src/pages/Team.tsx"],
+    ],
+  );
+  const helperRouterFiles = new Map([
+    ["package.json", JSON.stringify({ dependencies: { "react-router-dom": "7.0.0" } })],
+    ["src/routes.jsx", `
+      import Home from "./Home.jsx";
+      import About from "./About.jsx";
+      export function buildRoutes() {
+        return [{ path: "/", element: <Home /> }, { path: "/about", element: <About /> }];
+      }
+    `],
+    ["src/app.jsx", `
+      import { createHashRouter, createRoutesFromElements, Route } from "react-router-dom";
+      import { buildRoutes } from "./routes.jsx";
+      import Help from "./Help.jsx";
+      export const r1 = createHashRouter(buildRoutes());
+      export const r2 = createHashRouter(createRoutesFromElements(<Route path="/help" Component={Help} />));
+    `],
+    ["src/Home.jsx", `export default () => <h1>Home</h1>;`],
+    ["src/About.jsx", `export default () => <h1>About</h1>;`],
+    ["src/Help.jsx", `export default () => <h1>Help</h1>;`],
+  ]);
+  const helperInv = discoverRoutes(helperRouterFiles, { platform: "web" });
+  assert.deepEqual(
+    helperInv.routes.map((r) => [r.logicalPath, r.routeFile]).sort((a, b) => a[0].localeCompare(b[0])),
+    [["/", "src/Home.jsx"], ["/about", "src/About.jsx"], ["/help", "src/Help.jsx"]],
+  );
+});
+
+test("Static HTML works with zero package.json, tracks HTML/CSS/JS dependencies, extracts <a href> edges, and isolates page edits", () => {
+  const baseFiles = new Map([
+    ["index.html", `<!doctype html><html><head><title>Home Page</title><link rel="stylesheet" href="/styles/main.css"><script src="/app.js"></script></head><body><a href="/pricing.html">Pricing</a><a href="https://example.com">External</a></body></html>`],
+    ["pricing.html", `<!doctype html><html><head><title>Pricing</title><link rel="stylesheet" href="./styles/main.css"></head><body><a href="/">Home</a><a href="./docs/">Docs</a></body></html>`],
+    ["docs/index.html", `<!doctype html><html><head><title>Docs</title><link rel="stylesheet" href="./docs.css"></head><body><p>Standalone docs</p></body></html>`],
+    ["styles/main.css", `@import url("./tokens.css"); .hero { color: var(--brand); }`],
+    ["styles/tokens.css", `:root { --brand: #2563eb; }`],
+    ["docs/docs.css", `body { max-width: 720px; }`],
+    ["app.js", `console.log("ready");`],
+    ["tests/fixture.html", `<html><body>ignored</body></html>`],
+    ["dist/index.html", `<html><body>ignored</body></html>`],
+  ]);
+
+  const inventory = discoverRoutes(baseFiles, { platform: "web" });
+  assert.equal(inventory.routes.every((r) => r.provider === "static-html"), true);
+  assert.deepEqual(
+    inventory.routes.map((r) => [r.logicalPath, r.title]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ["/docs/index.html", "Docs"],
+      ["/index.html", "Home Page"],
+      ["/pricing.html", "Pricing"],
+    ],
+  );
+
+  // <a href> edges include clean "/" -> "/index.html" and "./docs/" -> "/docs/index.html".
+  const byId = new Map(inventory.routes.map((r) => [r.id, r.logicalPath]));
+  const edges = inventory.navigation.edges.map((e) => `${byId.get(e.from)} -> ${byId.get(e.to)} (${e.kind})`).sort();
+  assert.deepEqual(edges, [
+    "/index.html -> /pricing.html (navigate)",
+    "/pricing.html -> /docs/index.html (navigate)",
+    "/pricing.html -> /index.html (navigate)",
+  ]);
+
+  // Transitive CSS @import dependency tracking: editing styles/tokens.css impacts /index.html and /pricing.html, NOT /docs/index.html.
+  const tokenHead = new Map(baseFiles);
+  tokenHead.set("styles/tokens.css", `:root { --brand: #db2777; }`);
+  const tokenPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles,
+    headFiles: tokenHead,
+    changedFiles: [{ status: "modified", path: "styles/tokens.css" }],
+    platform: "web",
+  });
+  assert.deepEqual(
+    tokenPlan.surfaces.filter((s) => s.status === "modified").map((s) => s.headSurface.logicalPath).sort(),
+    ["/index.html", "/pricing.html"],
+  );
+
+  // Editing index.html does NOT act as a blanket global file in static-html (only /index.html is modified).
+  const homeHead = new Map(baseFiles);
+  homeHead.set("index.html", baseFiles.get("index.html").replace("Home Page", "New Home"));
+  const homePlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles,
+    headFiles: homeHead,
+    changedFiles: [{ status: "modified", path: "index.html" }],
+    platform: "web",
+  });
+  assert.deepEqual(
+    homePlan.surfaces.filter((s) => s.status === "modified").map((s) => s.headSurface.logicalPath),
+    ["/index.html"],
+  );
+  assert.equal(homePlan.surfaces.find((s) => s.headSurface.logicalPath === "/docs/index.html").headCapture, false);
+
+  // Deterministic plan check across reversed inputs.
+  const deterministic = verifyDeterministicPlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles,
+    headFiles: tokenHead,
+    changedFiles: [{ status: "modified", path: "styles/tokens.css" }],
+    platform: "web",
+  });
+  // public/-rooted static HTML maps public/index.html -> /index.html and keeps public/ edits per-page.
+  const publicHtml = new Map([
+    ["public/index.html", `<!doctype html><html><head><title>Pub Home</title></head><body><a href="/faq.html">FAQ</a></body></html>`],
+    ["public/faq.html", `<!doctype html><html><head><title>FAQ</title></head><body><h1>FAQ</h1></body></html>`],
+  ]);
+  const publicInv = discoverRoutes(publicHtml, { platform: "web" });
+  assert.equal(publicInv.routes[0].provider, "static-html");
+  assert.deepEqual(publicInv.routes.map((r) => r.path).sort(), ["/faq.html", "/index.html"]);
+  const publicHead = new Map(publicHtml);
+  publicHead.set("public/faq.html", `<!doctype html><html><head><title>FAQ Updated</title></head><body><h1>FAQ</h1></body></html>`);
+  const publicPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: publicHtml,
+    headFiles: publicHead,
+    changedFiles: [{ status: "modified", path: "public/faq.html" }],
+    platform: "web",
+  });
+  assert.deepEqual(
+    publicPlan.surfaces.filter((s) => s.status === "modified").map((s) => s.headSurface.path),
+    ["/faq.html"],
+  );
+});
+
+test("Web SPA provider supports explicit routes and index.html fallback with auto-detection priority", () => {
+  const spaFiles = new Map([
+    ["index.html", `<!doctype html><html><body><div id="app"></div><script type="module" src="/src/main.ts"></script></body></html>`],
+    ["src/main.ts", `import "./App";`],
+    ["src/App.tsx", `export default function App() { return <a href="/pricing">Pricing</a>; }`],
+  ]);
+
+  // Single index.html + explicit routes -> auto selects web-spa.
+  const explicit = discoverRoutes(spaFiles, {
+    platform: "web",
+    routes: ["/", "/pricing", "/orgs/:org"],
+    parameters: { "/orgs/:org": { org: "expo" } },
+  });
+  assert.equal(explicit.routes.every((r) => r.provider === "web-spa"), true);
+  assert.deepEqual(
+    explicit.routes.map((r) => [r.logicalPath, r.path]).sort((a, b) => a[0].localeCompare(b[0])),
+    [["/", "/"], ["/orgs/:org", "/orgs/expo"], ["/pricing", "/pricing"]],
+  );
+
+  // Explicit web-spa provider without routes defaults to ["/"].
+  const fallback = discoverRoutes(spaFiles, { provider: "web-spa", platform: "web" });
+  assert.deepEqual(fallback.routes.map((r) => r.path), ["/"]);
+
+  // Auto-detection priority: expo-router > nextjs-app > nextjs-pages > react-router > react-navigation > static-html > web-spa.
+  const nextBoth = new Map([
+    ["package.json", JSON.stringify({ dependencies: { next: "15.0.0" } })],
+    ["app/page.tsx", `export default () => null;`],
+    ["pages/index.tsx", `export default () => null;`],
+  ]);
+  assert.equal(discoverRoutes(nextBoth, { platform: "web" }).routes[0].provider, "nextjs-app");
+
+  const expoAndNext = new Map([
+    ["package.json", JSON.stringify({ dependencies: { "expo-router": "5.0.0", next: "15.0.0" } })],
+    ["app/index.tsx", `export default () => null;`],
+    ["app/page.tsx", `export default () => null;`],
+  ]);
+  assert.equal(discoverRoutes(expoAndNext, { platform: "web" }).routes[0].provider, "expo-router");
+
+  const routesOnly = discoverRoutes(new Map(), { platform: "web", routes: ["/", "/status"] });
+  assert.equal(routesOnly.routes[0].provider, "web-spa");
+  assert.deepEqual(routesOnly.routes.map((r) => r.path).sort(), ["/", "/status"]);
+});
+
+test("Expo Router on web and React Navigation on web emit concrete web paths and global web configs expand capture", () => {
+  const expoWeb = new Map([
+    ["package.json", JSON.stringify({ dependencies: { "expo-router": "5.0.0" } })],
+    ["app/+html.tsx", `export default function Html({ children }) { return children; }`],
+    ["app/index.tsx", `export default () => <a href="/about">About</a>;`],
+    ["app/about.tsx", `export default () => <main>About</main>;`],
+    ["app/about.web.tsx", `export default () => <main>About Web</main>;`],
+    ["public/logo.png", ""],
+  ]);
+  const expoInv = discoverRoutes(expoWeb, { platform: "web" });
+  assert.equal(expoInv.routes.every((r) => r.provider === "expo-router" && r.path.startsWith("/")), true);
+  assert.equal(expoInv.routes.find((r) => r.path === "/about").routeFile, "app/about.web.tsx");
+  assert.equal(expoInv.navigation.edges.length, 1);
+
+  for (const globalPath of ["app/+html.tsx", "public/logo.png", "next.config.mjs", "vite.config.ts", "webpack.config.js", "react-router.config.ts"]) {
+    const head = new Map(expoWeb);
+    head.set(globalPath, `${head.get(globalPath) ?? ""}\nexport const changed = 1;`);
+    const plan = createSourceCapturePlan({
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      baseFiles: expoWeb,
+      headFiles: head,
+      changedFiles: [{ status: expoWeb.has(globalPath) ? "modified" : "added", path: globalPath }],
+      platform: "web",
+    });
+    assert.equal(plan.surfaces.every((s) => s.status === "modified"), true, `expected ${globalPath} to expand capture`);
+  }
+
+  // React Navigation on web produces concrete "/" paths without scheme and extracts <Link screen="..."> edges.
+  const rnWeb = new Map([
+    ["package.json", JSON.stringify({ dependencies: { "@react-navigation/native": "7.0.0", "@react-navigation/native-stack": "7.0.0" } })],
+    ["index.html", `<!doctype html><html><body><div id="root"></div></body></html>`],
+    ["src/App.tsx", `
+      import { NavigationContainer } from "@react-navigation/native";
+      import { createNativeStackNavigator } from "@react-navigation/native-stack";
+      import HomeScreen from "./HomeScreen";
+      import FeedScreen from "./FeedScreen";
+      const Stack = createNativeStackNavigator();
+      const linking = { prefixes: [], config: { screens: { Home: "", Feed: "feed" } } };
+      export default function App() {
+        return (
+          <NavigationContainer linking={linking}>
+            <Stack.Navigator>
+              <Stack.Screen name="Home" component={HomeScreen} />
+              <Stack.Screen name="Feed" component={FeedScreen} />
+            </Stack.Navigator>
+          </NavigationContainer>
+        );
+      }
+    `],
+    ["src/HomeScreen.tsx", `import { Link } from "@react-navigation/native"; export default () => <Link screen="Feed">Feed</Link>;`],
+    ["src/FeedScreen.tsx", `export default () => null;`],
+  ]);
+  const rnInv = discoverRoutes(rnWeb, { platform: "web" });
+  assert.equal(rnInv.routes.every((r) => r.provider === "react-navigation"), true);
+  assert.deepEqual(rnInv.routes.map((r) => r.path).sort(), ["/", "/feed"]);
+  assert.equal(rnInv.navigation.edges.length, 1);
+});
+
+test("readSourceSnapshot reads HTML, CSS, SCSS, MDX, and JS content from a real Git commit", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "explore-web-snapshot-"));
+  try {
+    const git = (...args) => {
+      const result = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    git("init");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test User");
+    mkdirSync(path.join(dir, "styles"), { recursive: true });
+    writeFileSync(path.join(dir, "index.html"), `<!doctype html><html><head><title>Snap</title><link rel="stylesheet" href="/styles/site.css"><script src="/app.js"></script></head><body><a href="/about.html">About</a></body></html>`);
+    writeFileSync(path.join(dir, "about.html"), `<!doctype html><html><head><title>About</title><link rel="stylesheet" href="/styles/site.css"></head><body><h1>About</h1></body></html>`);
+    writeFileSync(path.join(dir, "styles/site.css"), `@import "./theme.scss"; body { color: black; }`);
+    writeFileSync(path.join(dir, "styles/theme.scss"), `$fg: #111;`);
+    writeFileSync(path.join(dir, "app.js"), `export const ok = true;`);
+    writeFileSync(path.join(dir, "notes.mdx"), `# Notes`);
+    git("add", ".");
+    git("commit", "-m", "initial web app");
+    const sha = git("rev-parse", "HEAD");
+
+    const snapshot = readSourceSnapshot(dir, sha);
+    assert.ok(snapshot.get("index.html").includes("<title>Snap</title>"));
+    assert.ok(snapshot.get("styles/site.css").includes("@import"));
+    assert.ok(snapshot.get("styles/theme.scss").includes("$fg"));
+    assert.ok(snapshot.get("notes.mdx").includes("# Notes"));
+    assert.ok(snapshot.get("app.js").includes("ok = true"));
+
+    const inventory = discoverRoutes(snapshot, { platform: "web" });
+    assert.equal(inventory.routes.length, 2);
+    assert.equal(inventory.routes[0].provider, "static-html");
+    const deps = surfaceDependencies(inventory.routes, snapshot, "web");
+    assert.deepEqual(deps.unresolved, []);
+    const indexRoute = deps.routes.find((r) => r.logicalPath === "/index.html");
+    assert.deepEqual(indexRoute.sourceFiles, ["app.js", "index.html", "styles/site.css", "styles/theme.scss"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const fixture of WEB_FIXTURES) {
+  test(`real web fixture "${fixture.id}" discovers all expected base and head routes via explicit and auto provider`, () => {
+    const baseFiles = readDirectorySnapshot(fixture.baseDir);
+    const headFiles = readDirectorySnapshot(fixture.baseDir, fixture.headOverlayDir);
+    const commonOptions = {
+      platform: "web",
+      ...(fixture.config.navigation?.entry ? { entry: fixture.config.navigation.entry } : {}),
+      ...(fixture.config.parameters ? { parameters: fixture.config.parameters } : {}),
+    };
+
+    // 1. Explicit provider discovery on base.
+    const explicitBase = discoverRoutes(baseFiles, { ...commonOptions, provider: fixture.provider });
+    // 2. Auto provider discovery on base must resolve to the exact same provider and routes!
+    const autoBase = discoverRoutes(baseFiles, { ...commonOptions, provider: "auto" });
+    assert.deepEqual(autoBase, explicitBase);
+    assert.equal(explicitBase.routes.every((r) => r.provider === fixture.provider), true);
+
+    const expectedBase = fixture.expectedRoutes.filter((r) => (r.variants ?? "both") !== "head");
+    assert.deepEqual(
+      explicitBase.routes.map((r) => r.path).sort(),
+      expectedBase.map((r) => r.url).sort(),
+    );
+    for (const route of explicitBase.routes) {
+      assert.ok(route.path && route.path.startsWith("/"), `${fixture.id}: expected concrete web path for ${route.logicalPath}, got ${route.path}`);
+    }
+    validateSourceRoutes(explicitBase.routes);
+    validateNavigationGraph(explicitBase.navigation, explicitBase.routes.map((r) => r.id));
+
+    // 3. Head (base + overlay) discovery.
+    const headInventory = discoverRoutes(headFiles, { ...commonOptions, provider: "auto" });
+    const expectedHead = fixture.expectedRoutes.filter((r) => (r.variants ?? "both") !== "base");
+    assert.deepEqual(
+      headInventory.routes.map((r) => r.path).sort(),
+      expectedHead.map((r) => r.url).sort(),
+    );
+    validateSourceRoutes(headInventory.routes);
+    validateNavigationGraph(headInventory.navigation, headInventory.routes.map((r) => r.id));
+
+    // 4. Capture plan base -> head detects added and modified routes deterministically.
+    const plan = createSourceCapturePlan({
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      baseFiles,
+      headFiles,
+      changedFiles: diffSnapshots(baseFiles, headFiles),
+      ...commonOptions,
+      provider: "auto",
+    });
+    const addedUrls = plan.surfaces.filter((s) => s.status === "added").map((s) => s.headSurface.path).sort();
+    assert.deepEqual(addedUrls, (fixture.expectedAddedRoutes ?? []).sort());
+
+    const changedOrAddedUrls = new Set(
+      plan.surfaces
+        .filter((s) => s.status === "modified" || s.status === "added")
+        .map((s) => s.headSurface.path),
+    );
+    for (const expectedChanged of fixture.expectedChangedRoutes) {
+      const matched = expectedHead.find((r) => r.route === expectedChanged);
+      assert.ok(matched && changedOrAddedUrls.has(matched.url), `${fixture.id}: expected ${expectedChanged} (${matched?.url}) to be marked modified`);
+    }
+  });
+}
