@@ -257,18 +257,18 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     if (resolvedDir === ".." || resolvedDir.startsWith("../")) return undefined;
     const importerDir = posix.dirname(importer);
     // Require either a deeper subdirectory (e.g. `./locales/`) or a non-empty filename prefix (e.g. `./locale-`).
-    const normalizedDir = resolvedDir === "." ? "" : `${resolvedDir.replace(/\/+$/, "")}/`;
-    const normalizedImporterDir = importerDir === "." ? "" : `${importerDir.replace(/\/+$/, "")}/`;
+    const normalizedDir = resolvedDir === "." || resolvedDir === "./" ? "" : `${resolvedDir.replace(/\/+$/, "")}/`;
+    const normalizedImporterDir = importerDir === "." || importerDir === "./" ? "" : `${importerDir.replace(/\/+$/, "")}/`;
     if (normalizedDir === normalizedImporterDir && !filePrefix) return undefined;
     const tails = node.templateSpans.map(span => span.literal.text.split(/[?#]/)[0]!);
     const lastTail = tails.at(-1) ?? "";
-    const middlePattern = tails.slice(0, -1).map(part => `.+${escapeRegExp(part)}`).join("");
+    const middlePattern = tails.slice(0, -1).map(part => `[^/]+${escapeRegExp(part)}`).join("");
     const suffixPattern = /\.[cm]?jsx?$/i.test(lastTail)
       ? `${escapeRegExp(lastTail.replace(/\.[cm]?jsx?$/i, ""))}\\.[cm]?[jt]sx?`
       : lastTail
         ? escapeRegExp(lastTail)
         : "(?:\\.[cm]?[jt]sx?|\\.json|\\.css|\\.scss)?";
-    const pattern = new RegExp(`^${escapeRegExp(normalizedDir + filePrefix)}${middlePattern}.+${suffixPattern}$`, "i");
+    const pattern = new RegExp(`^${escapeRegExp(normalizedDir + filePrefix)}${middlePattern}[^/]+${suffixPattern}$`, "i");
     return [...files.keys()].filter(candidate => !/(?:^|\/)surfaces?\.json$/.test(candidate) && pattern.test(candidate)).sort();
   };
   const entrySharedDependencies = (path: string): string[] => {

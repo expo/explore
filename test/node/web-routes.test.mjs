@@ -383,6 +383,67 @@ test("React Router entry scan tracks bounded computed imports and shared styles 
   });
   assert.equal(unboundedPlan.conservative, true);
   assert.deepEqual(unboundedPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), ["/", "/about"]);
+
+  // 5. A nested file under src/locales/admin/en.js is NOT matched by single-segment `./locales/${locale}.js`,
+  //    so editing it captures ONLY the route that explicitly imports it.
+  const nestedBase = new Map(baseFiles);
+  nestedBase.set("src/locales/admin/en.js", 'export default { title: "Admin" };');
+  nestedBase.set("src/About.tsx", 'import adminLocale from "./locales/admin/en.js"; export default () => <h1>{adminLocale.title}</h1>;');
+  const nestedHead = new Map(nestedBase);
+  nestedHead.set("src/locales/admin/en.js", 'export default { title: "Admin v2" };');
+  const nestedPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: nestedBase,
+    headFiles: nestedHead,
+    changedFiles: diffSnapshots(nestedBase, nestedHead),
+    platform: "web",
+  });
+  assert.equal(nestedPlan.conservative, false);
+  assert.deepEqual(nestedPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path), ["/about"]);
+
+  // 6. A root-level entry importing `./locale-${lang}.js` matches root `locale-en.js` (no `./` prefix),
+  //    while a bare root `./${name}.js` still falls back to conservative capture.
+  const rootEntryBase = new Map([
+    ["index.html", '<script type="module" src="/main.tsx"></script>'],
+    ["main.tsx", 'const lang = "en"; void import(`./locale-${lang}.js`); import "./router";'],
+    ["locale-en.js", 'export default { ok: true };'],
+    ["router.tsx", `
+      import { createBrowserRouter } from "react-router-dom";
+      import Home from "./Home";
+      import About from "./About";
+      export const router = createBrowserRouter([{ path: "/", Component: Home }, { path: "/about", Component: About }]);
+    `],
+    ["Home.tsx", "export default () => <h1>Home</h1>;"],
+    ["About.tsx", "export default () => <h1>About</h1>;"],
+  ]);
+  const rootLocaleHead = new Map(rootEntryBase);
+  rootLocaleHead.set("locale-en.js", 'export default { ok: false };');
+  const rootLocalePlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: rootEntryBase,
+    headFiles: rootLocaleHead,
+    changedFiles: diffSnapshots(rootEntryBase, rootLocaleHead),
+    platform: "web",
+  });
+  assert.equal(rootLocalePlan.conservative, false);
+  assert.deepEqual(rootLocalePlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), ["/", "/about"]);
+
+  const bareRootBase = new Map(rootEntryBase);
+  bareRootBase.set("main.tsx", 'const name = "x"; void import(`./${name}.js`); import "./router";');
+  const bareRootHead = new Map(bareRootBase);
+  bareRootHead.set("About.tsx", "export default () => <h1>Updated</h1>;");
+  const bareRootPlan = createSourceCapturePlan({
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    baseFiles: bareRootBase,
+    headFiles: bareRootHead,
+    changedFiles: diffSnapshots(bareRootBase, bareRootHead),
+    platform: "web",
+  });
+  assert.equal(bareRootPlan.conservative, true);
+  assert.deepEqual(bareRootPlan.surfaces.filter((s) => s.headCapture).map((s) => s.headSurface.path).sort(), ["/", "/about"]);
 });
 
 test("React Router extracts JSX <Routes><Route> trees with nested layouts and createRoutesFromElements", () => {
