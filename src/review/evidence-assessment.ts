@@ -17,10 +17,11 @@ import { projectRuntimeEvidence } from "./runtime-evidence.js";
 import { surfaceSourceScope, type SourceCapturePlan, type SurfaceSourceScope } from "../source/capture-plan.js";
 import { ExploreStore, validateMap } from "../map/store.js";
 import type { SourceRoute } from "../contracts/source-route.js";
-import type { ExploreMap } from "../types.js";
+import type { ExploreMap, Platform } from "../types.js";
 import {
   assessVisualMeasurements,
   diffScreenshots,
+  diffScreenshotsInNode,
   type ScreenshotDiffMeasurement,
   type VisualDiffRegion,
   type VisualEvidenceAssessment,
@@ -36,6 +37,7 @@ export const DEFAULT_EVIDENCE_TIME_BUDGET_MS = 10 * 60_000;
 const MAX_DESCRIPTION_LENGTH = 160;
 const MAX_REGIONS = 8;
 const VISUAL_TOOL = `agent-device@${AGENT_DEVICE_VERSION}`;
+const NODE_VISUAL_TOOL = "explore-pixel-diff";
 
 /** One captured side of the public review: its export directory, bundle, and optional runtime map. */
 export type PublicEvidenceSide = {
@@ -125,7 +127,7 @@ function percentage(value: number | undefined): string {
   return value === undefined ? "?" : `${(Math.round(value * 100) / 100).toString()}%`;
 }
 
-function visualVerdict(assessment: VisualEvidenceAssessment, threshold: number): PublicVisualVerdict {
+function visualVerdict(assessment: VisualEvidenceAssessment, threshold: number, tool = VISUAL_TOOL): PublicVisualVerdict {
   const representative = assessment.representative;
   const regions = representative
     ? [...representative.regions]
@@ -148,7 +150,7 @@ function visualVerdict(assessment: VisualEvidenceAssessment, threshold: number):
       : { mismatchPercentage: assessment.crossBuildMismatchPercentage }),
     threshold,
     ...(regions && regions.length > 0 ? { regions } : {}),
-    tool: VISUAL_TOOL,
+    tool,
   };
 }
 
@@ -531,13 +533,13 @@ function captureDiagnostic(surface: PlanSurface, side: "base" | "head", evidence
  */
 export async function assessPublicEvidence(options: {
   /** The captured platform; its status bar band is left out of the visual verdict. Absent: iOS. */
-  platform?: "ios" | "android";
+  platform?: Platform;
   /** The system-drawn areas left out of the visual verdict; absent, the platform's bands. */
   systemRegions?: SystemRegion[];
   plan: SourceCapturePlan;
   base: PublicEvidenceSide;
   head: PublicEvidenceSide;
-  agentDeviceCommand: string;
+  agentDeviceCommand?: string;
   profile: string;
   threshold?: number;
   timeBudgetMs?: number;
@@ -551,18 +553,26 @@ export async function assessPublicEvidence(options: {
   const now = options.now ?? Date.now;
   const deadline = now() + (options.timeBudgetMs ?? DEFAULT_EVIDENCE_TIME_BUDGET_MS);
   const surfaces: Record<string, PublicSurfaceAssessment> = {};
+  const useNodeDiff = options.platform === "web"
+    || options.head.bundle.platform === "web"
+    || options.head.bundle.controller === "playwright";
+  const visualTool = useNodeDiff && !options.measure ? NODE_VISUAL_TOOL : VISUAL_TOOL;
   let visualAvailable = true;
-  if (!options.measure) {
+  if (!options.measure && !useNodeDiff) {
     try {
       // `stat` follows the npm `.bin` symlink; `lstat` would report the link itself and skip every comparison.
-      visualAvailable = isAbsolute(options.agentDeviceCommand) && (await stat(options.agentDeviceCommand)).isFile();
+      visualAvailable = Boolean(options.agentDeviceCommand) && isAbsolute(options.agentDeviceCommand!) && (await stat(options.agentDeviceCommand!)).isFile();
     } catch {
       visualAvailable = false;
     }
   }
-  const measure = options.measure ?? (async (baselinePath: string, currentPath: string) => (
-    await diffScreenshots({ baselinePath, currentPath, command: options.agentDeviceCommand, threshold })
-  ));
+  const measure = options.measure ?? (useNodeDiff
+    ? (async (baselinePath: string, currentPath: string) => (
+      await diffScreenshotsInNode({ baselinePath, currentPath, threshold, allowHeightMismatch: true })
+    ))
+    : (async (baselinePath: string, currentPath: string) => (
+      await diffScreenshots({ baselinePath, currentPath, command: options.agentDeviceCommand!, threshold })
+    )));
   type ComparedPair = { visual: PublicVisualVerdict; assessment: VisualEvidenceAssessment };
   /** One pair's measurement, verdict and region moves: the work that runs ahead of the surface loop. */
   const comparePair = async (basePath: string, headPath: string): Promise<ComparedPair> => {
@@ -577,7 +587,7 @@ export async function assessPublicEvidence(options: {
       crossBuild: [measurement],
       representative: measurement,
     });
-    const visual = visualVerdict(assessment, threshold);
+    const visual = visualVerdict(assessment, threshold, visualTool);
     // Measuring moves is extra: once the comparison budget is spent, regions go out unmeasured.
     if (visual.verdict === "modified" && visual.regions?.length && now() <= deadline) {
       Object.assign(visual, await withRegionShifts(basePath, headPath, measurement.regions, visual.regions));
@@ -753,7 +763,7 @@ export async function assessPublicEvidence(options: {
       const raw = await measure(basePath, headPath);
       const { measurement, ignoredStatusBar: ignoredTop, ignoredHomeIndicator: ignoredBottom } = ignoreSystemRegions(raw, system, systemBandFrameLoader(raw, threshold));
       const visual = visualVerdict(assessVisualMeasurements({ baselineSamples: 1, currentSamples: 1, requiredSamples: 1,
-        baselineWithin: [], currentWithin: [], crossBuild: [measurement], representative: measurement }), threshold);
+        baselineWithin: [], currentWithin: [], crossBuild: [measurement], representative: measurement }), threshold, visualTool);
       if (ignoredTop > 0) visual.ignoredStatusBarRegions = ignoredTop;
       if (ignoredBottom > 0) visual.ignoredHomeIndicatorRegions = ignoredBottom;
       if (ignoredTop > 0 || ignoredBottom > 0) visual.systemRegions = system.map((area) => ({ ...area }));
@@ -770,7 +780,7 @@ export async function assessPublicEvidence(options: {
   return {
     surfaces,
     summary: {
-      visual: visualAvailable ? { ...visualCounts, threshold, tool: VISUAL_TOOL } : null,
+      visual: visualAvailable ? { ...visualCounts, threshold, tool: visualTool } : null,
       accessibility: accessibilityAvailable ? accessibilityCounts : null,
       review: reviewCounts,
       capture, comparison, diagnostics,

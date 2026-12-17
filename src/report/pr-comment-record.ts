@@ -16,17 +16,17 @@ import { isTargetId } from "../config/explore-config.js";
  * Records read back from GitHub are untrusted: anything that does not match the schema is dropped and the
  * comment renders without it.
  */
-export type CommentPlatform = "ios" | "android";
-/** A target id (`ios`, `android`, or an id from config.yaml's targets); it keys records and history entries. */
+export type CommentPlatform = "ios" | "android" | "web";
+/** A target id (`ios`, `android`, `web`, or an id from config.yaml's targets); it keys records and history entries. */
 export type CommentTarget = string;
 /** A config has at most 8 targets; a comment never holds more records than that. */
 export const MAX_COMMENT_TARGETS = 8;
-const PLATFORM_LABELS: Record<CommentPlatform, string> = { ios: "iOS", android: "Android" };
-const LEGACY_ORDER: CommentPlatform[] = ["ios", "android"];
+const PLATFORM_LABELS: Record<CommentPlatform, string> = { ios: "iOS", android: "Android", web: "Web" };
+const LEGACY_ORDER: CommentPlatform[] = ["ios", "android", "web"];
 
-/** The label a target shows without a `label` of its own: iOS and Android for the per-platform ids, else the id. */
+/** The label a target shows without a `label` of its own: iOS, Android and Web for the per-platform ids, else the id. */
 export function defaultTargetLabel(id: CommentTarget): string {
-  return id === "ios" || id === "android" ? PLATFORM_LABELS[id] : id;
+  return id === "ios" || id === "android" || id === "web" ? PLATFORM_LABELS[id] : id;
 }
 export type RecordPhase = "pending" | "capturing" | "ready" | "failed";
 /**

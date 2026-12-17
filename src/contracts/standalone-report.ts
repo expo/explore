@@ -1,5 +1,5 @@
 import type { PublicReview } from "./capture.js";
-import type { BuildWorkspacePayload, Coverage, ExploreMap } from "../types.js";
+import type { BuildWorkspacePayload, Coverage, ExploreMap, Platform } from "../types.js";
 
 export const STANDALONE_REPORT_CONTRACT = "expo.explore.standalone-report.v1" as const;
 export const EMBEDDED_ASSET_PREFIX = "expo-explore-asset:";
@@ -18,7 +18,7 @@ export type ExplorationReport = {
   map: ExploreMap;
   coverage: Coverage;
   exploration: {
-    app: { name: string; bundleId: string; platform: "ios" | "android"; version?: string; buildNumber?: string };
+    app: { name: string; bundleId: string; platform: Platform; version?: string; buildNumber?: string };
     /** Absent when the app was already installed on a session Explore attached to (explore:session). */
     archive?: { kind: string; sha256: string; bytes: number; fileName: string };
     device: { model: string; osVersion: string };

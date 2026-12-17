@@ -89,7 +89,7 @@ const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 /** The largest report ZIP a hosted preview serves. */
 export const MAX_REPORT_BYTES = 256 * 1024 * 1024;
 const ZIP_DATE = new Date("2000-01-01T00:00:00Z");
-const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android" };
+const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android", web: "Web" };
 
 /** The target of a report from before targets, or of a config without them: its platform, under the platform's name. */
 export function platformTarget(platform: ExplorePlatform): RunTarget {

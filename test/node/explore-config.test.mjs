@@ -68,7 +68,8 @@ test("validates device, capture limits, providers, paths, and custom app schemes
     assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, scheme } }), /custom scheme/);
   }
   assert.equal(validateExploreConfig({ ...base(), app: { ...base().app, platform: "android" } }).app.platform, "android");
-  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }), /app.platform/);
+  assert.equal(validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }).app.platform, "web");
+  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "tvos" } }), /app.platform/);
   assert.throws(() => validateExploreConfig({ ...base(), device: { name: "bad\nname" } }), /control characters/);
 });
 
@@ -233,9 +234,10 @@ test("platforms: the map adds Android next to the flat iOS fields and flattens p
   assert.deepEqual(configPlatforms(validateExploreConfig({ ...base(), platforms: { android: { bundleId: "com.example.app", easProfile: "x" } } })), ["android"]);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: { android: {} } }), /platforms.android needs bundleId and easProfile/);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: {} }), /platforms must list/);
-  assert.throws(() => validateExploreConfig({ ...base(), platforms: { web: {} } }), /unsupported field web/);
+  assert.deepEqual(configPlatforms(validateExploreConfig({ ...base(), platforms: { web: {} } })), ["web"]);
+  assert.throws(() => validateExploreConfig({ ...base(), platforms: { tvos: {} } }), /unsupported field tvos/);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: { ios: { simulator: true } } }), /unsupported field simulator/);
-  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }), /app.platform must be one of ios, android/);
+  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "tvos" } }), /app.platform must be one of ios, android, web/);
 });
 
 test("ci.trustedAuthors is a short list of GitHub logins", () => {
@@ -270,7 +272,7 @@ test("--controller overrides the config's controller for one run and is validate
   assert.equal(argent.capture.controller, "argent");
   assert.deepEqual(withRunOverrides(argent, { controller: "agent-device" }), plain);
   assert.deepEqual(withRunOverrides(plain, {}), plain);
-  assert.throws(() => withRunOverrides(plain, { controller: "appium" }), /--controller must be agent-device or argent/);
+  assert.throws(() => withRunOverrides(plain, { controller: "appium" }), /--controller must be agent-device, argent, or playwright/);
 });
 
 test("capture.simulator: local runs on a simulator on this Mac; eas, the default, leaves the config as it was", () => {
@@ -347,7 +349,7 @@ test("a config without targets has one target per platform, named after it", () 
 });
 
 test("target ids and entries are validated", () => {
-  for (const targets of [{ Base: { platform: "ios" } }, { head: { platform: "ios" } }, { iphone: { platform: "web" } }, { iphone: { platform: "ios", pose: "flat" } },
+  for (const targets of [{ Base: { platform: "ios" } }, { head: { platform: "ios" } }, { iphone: { platform: "tvos" } }, { iphone: { platform: "ios", pose: "flat" } },
     { pixel: { platform: "android" } }, {}]) {
     assert.throws(() => validateExploreConfig({ ...base(), targets }), error => error.code === "CONFIG_INVALID", JSON.stringify(targets));
   }

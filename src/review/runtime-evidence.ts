@@ -92,8 +92,8 @@ export type RawCaptureSample = {
 };
 
 export type RawSimulatorEnvironment = {
-  provider: "eas-simulator" | "local-simulator";
-  controller: "agent-device" | "argent";
+  provider: "eas-simulator" | "local-simulator" | "playwright-browser";
+  controller: "agent-device" | "argent" | "playwright";
   platform: Platform;
   deviceModel: string;
   osVersion: string;
@@ -246,8 +246,8 @@ export type RuntimeEnvironmentEvidence = {
   id: "environment";
   profile: EvidenceField<"capture-context", string>;
   fixturePersona?: EvidenceField<"capture-context", string>;
-  provider: EvidenceField<"eas-agent-device", "eas-simulator" | "local-simulator">;
-  controller: EvidenceField<"eas-agent-device", "agent-device" | "argent">;
+  provider: EvidenceField<"eas-agent-device", "eas-simulator" | "local-simulator" | "playwright-browser">;
+  controller: EvidenceField<"eas-agent-device", "agent-device" | "argent" | "playwright">;
   controllerPackageVersion?: EvidenceField<"capture-context", string>;
   easCliVersion?: EvidenceField<"capture-context", string>;
   platform: EvidenceField<"eas-agent-device", Platform>;

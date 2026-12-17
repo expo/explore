@@ -49,7 +49,7 @@ export type ViewerLinkInput = {
   runId: string;
   runAttempt: string;
   /** Set by the matrix workflows; the Viewer then downloads the platform-suffixed report artifact. */
-  platform?: "ios" | "android";
+  platform?: "ios" | "android" | "web";
   /** The capture target's id when the run captures several (wins over `platform`); the artifact is suffixed with it. */
   target?: string;
   configPath: string;
@@ -64,7 +64,7 @@ const TARGET_ID = /^[a-z][a-z0-9-]{0,31}$/;
  */
 export function targetParameter(id: string): ["platform" | "target", string] {
   if (!TARGET_ID.test(id) || ["base", "head", "report"].includes(id) || id.startsWith("install-")) throw new Error("target id is invalid");
-  return [id === "ios" || id === "android" ? "platform" : "target", id];
+  return [id === "ios" || id === "android" || id === "web" ? "platform" : "target", id];
 }
 
 const SAFE_ID = /^[A-Za-z0-9._-]{1,200}$/;

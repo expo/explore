@@ -1,4 +1,4 @@
-import type { RunTarget } from "../types.js";
+import type { Platform, RunTarget, ViewportSpec } from "../types.js";
 import { validateSourceRoutes, type SourceRoute } from "./source-route.js";
 import type { SourceCapturePlan, SurfaceSourceScope } from "../source/capture-plan.js";
 import type { ReviewPresentation } from "./review.js";
@@ -70,12 +70,12 @@ export type CaptureBundle = {
   contract: "explore.bundle";
   side: "base" | "head"; gitCommit: string; easBuildId: string | null; easProjectId: string | null;
   /** Absent in bundles captured before Android support: iOS. */
-  platform?: "ios" | "android";
+  platform?: Platform;
   /** Execution completion time, recorded even when no routes require screenshots. */
   completedAt?: string;
   appName?: string;
   /** The device controller that drove the capture; absent for agent-device, the default. */
-  controller?: "argent";
+  controller?: "argent" | "playwright";
   /** The icon the app config declares, shrunk to at most 128 pixels; absent when unavailable. */
   appIcon?: Omit<AppIconImage, "url"> & { path: string };
   profile: string; selectedSurfaceIds: string[];
@@ -156,8 +156,8 @@ export function assertAgentAcceptance(bundle: CaptureBundle,
  */
 export const STATUS_BAR_BAND_PERCENT = 6.5;
 /** The top band of a portrait screenshot that holds the system status bar, per platform. */
-export const STATUS_BAR_BAND_PERCENT_BY_PLATFORM: Record<"ios" | "android", number> = { ios: STATUS_BAR_BAND_PERCENT, android: 7 };
-export function statusBarBandPercent(platform: "ios" | "android" | undefined): number {
+export const STATUS_BAR_BAND_PERCENT_BY_PLATFORM: Record<Platform, number> = { ios: STATUS_BAR_BAND_PERCENT, android: 7, web: 0 };
+export function statusBarBandPercent(platform: Platform | undefined): number {
   return STATUS_BAR_BAND_PERCENT_BY_PLATFORM[platform ?? "ios"];
 }
 /**
@@ -166,9 +166,9 @@ export function statusBarBandPercent(platform: "ios" | "android" | undefined): n
  * under it, so it differs between captures just as the status bar does. Android's gesture pill is
  * left to the app for now: the emulator frames show no system-drawn band there.
  */
-export const HOME_INDICATOR_BAND_PERCENT_BY_PLATFORM: Record<"ios" | "android", number> = { ios: 3, android: 0 };
+export const HOME_INDICATOR_BAND_PERCENT_BY_PLATFORM: Record<Platform, number> = { ios: 3, android: 0, web: 0 };
 /** The bottom band of a portrait screenshot that holds the system home indicator, per platform; 0 when there is none. */
-export function homeIndicatorBandPercent(platform: "ios" | "android" | undefined): number {
+export function homeIndicatorBandPercent(platform: Platform | undefined): number {
   return HOME_INDICATOR_BAND_PERCENT_BY_PLATFORM[platform ?? "ios"];
 }
 
@@ -189,14 +189,15 @@ export const DUO_PANELS = {
   inner: { width: 951, height: 669, statusBar: { x: 883, y: 34, width: 40, height: 64 } },
 } as const;
 const DUO_STATUS_BAR_PADDING_POINTS = 4;
-const isFoldable = (platform: "ios" | "android" | undefined, device: string | undefined) => platform !== "android" && /\bduo\b/i.test(device ?? "");
+const isFoldable = (platform: Platform | undefined, device: string | undefined) => platform !== "android" && platform !== "web" && /\bduo\b/i.test(device ?? "");
 
 /**
  * The areas the verdict leaves out for a capture: the platform's status-bar band and, on iOS, its home-indicator
- * band; on an iPhone foldable, the lit panel's status-bar pill instead of a top band. `pose` is the capture's device pose
- * (closed lights the outer panel; open and half-open the inner one); a foldable with none boots closed.
+ * band; on an iPhone foldable, the lit panel's status-bar pill instead of a top band; on web, none. `pose` is the
+ * capture's device pose (closed lights the outer panel; open and half-open the inner one); a foldable with none boots closed.
  */
-export function systemRegions(options: { platform?: "ios" | "android" | undefined; device?: string | undefined; pose?: string | undefined }): SystemRegion[] {
+export function systemRegions(options: { platform?: Platform | undefined; device?: string | undefined; pose?: string | undefined }): SystemRegion[] {
+  if (options.platform === "web") return [];
   const regions: SystemRegion[] = [];
   if (isFoldable(options.platform, options.device)) {
     const panel = options.pose === "open" || options.pose === "half-open" ? DUO_PANELS.inner : DUO_PANELS.outer;
@@ -206,7 +207,8 @@ export function systemRegions(options: { platform?: "ios" | "android" | undefine
       x: percent(panel.statusBar.x - pad, panel.width), y: percent(panel.statusBar.y - pad, panel.height),
       width: percent(panel.statusBar.width + 2 * pad, panel.width), height: percent(panel.statusBar.height + 2 * pad, panel.height) });
   } else {
-    regions.push({ kind: "status-bar", x: 0, y: 0, width: 100, height: statusBarBandPercent(options.platform) });
+    const top = statusBarBandPercent(options.platform);
+    if (top > 0) regions.push({ kind: "status-bar", x: 0, y: 0, width: 100, height: top });
   }
   const home = homeIndicatorBandPercent(options.platform);
   if (home > 0) regions.push({ kind: "home-indicator", x: 0, y: 100 - home, width: 100, height: home });
@@ -296,10 +298,12 @@ export type PublicReview = {
     projectId: string; buildId: string; gitCommit: string; appName?: string; appVersion?: string; appBuildNumber?: string;
     appIcon?: AppIconImage;
     /** Absent in reports published before Android support: iOS. */
-    platform?: "ios" | "android";
+    platform?: Platform;
     /** The device controller that drove the head capture; absent for agent-device, the default. */
-    controller?: "argent";
+    controller?: "argent" | "playwright";
     device?: { model: string; osVersion: string };
+    /** Viewport geometry captured for web reports. */
+    viewport?: ViewportSpec;
     /** The share of each screenshot's height the verdict ignored as the status bar. */
     statusBarBandPercent?: number;
     /** The share of each screenshot's height, from the bottom, the verdict ignored as the home indicator. */
@@ -307,7 +311,7 @@ export type PublicReview = {
     /** Every system-drawn area the verdict leaves out of each screenshot; the bands above, or a foldable's rail pill. */
     systemRegions?: SystemRegion[];
     /** Every platform the config captures, so the Viewer can offer the sibling platform's report of the same run. */
-    platforms?: Array<"ios" | "android">;
+    platforms?: Array<Platform>;
     /** The target this report captured; absent in reports from before targets, whose target is their platform. */
     target?: RunTarget;
     /** Every target the config captures, in config order, when more than one: the sibling reports of the same run. */

@@ -61,12 +61,12 @@ function comparisonStatus(surface: Surface): BuildComparisonEntry["status"] {
  * screenshots are one pixel per point; Android's are in the screenshot's own pixels, since the report does not
  * know the screen's density.
  */
-function regionMove(region: NonNullable<NonNullable<Surface["visual"]>["regions"]>[number], platform: "ios" | "android" | undefined): RegionMove | undefined {
+function regionMove(region: NonNullable<NonNullable<Surface["visual"]>["regions"]>[number], platform: "ios" | "android" | "web" | undefined): RegionMove | undefined {
   const { shift, rect, normalizedRect } = region;
   if (!shift || !(normalizedRect.width > 0) || !(normalizedRect.height > 0)) return undefined;
   const imageWidth = (rect.width * 100) / normalizedRect.width;
   const imageHeight = (rect.height * 100) / normalizedRect.height;
-  return { x: (shift.x * 100) / imageWidth, y: (shift.y * 100) / imageHeight, amount: { x: shift.x, y: shift.y }, unit: platform === "android" ? "px" : "pt" };
+  return { x: (shift.x * 100) / imageWidth, y: (shift.y * 100) / imageHeight, amount: { x: shift.x, y: shift.y }, unit: platform === "android" || platform === "web" ? "px" : "pt" };
 }
 
 /** The side's route exists and was planned, but its capture ended without a screenshot. */

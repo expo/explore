@@ -67,7 +67,7 @@
       "format": "date-time",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z$"
     },
-    "platform": { "enum": ["ios", "android"] },
+    "platform": { "enum": ["ios", "android", "web"] },
     "runTarget": {
       "type": "object",
       "additionalProperties": false,
@@ -78,7 +78,7 @@
         "label": { "type": "string", "minLength": 1 }
       }
     },
-    "controller": { "enum": ["agent-device", "argent"] },
+    "controller": { "enum": ["agent-device", "argent", "playwright"] },
     "actionKind": {
       "enum": ["press", "fill", "swipe", "back", "dismiss", "deep-link", "key", "other"]
     },
@@ -119,7 +119,7 @@
         "number": { "type": "string" },
         "hash": { "type": "string" },
         "gitCommit": { "type": "string" },
-        "source": { "enum": ["local", "eas", "store", "unknown"] }
+        "source": { "enum": ["local", "eas", "store", "web", "unknown"] }
       }
     },
     "environment": {
@@ -128,6 +128,18 @@
       "properties": {
         "deviceModel": { "type": "string" },
         "osVersion": { "type": "string" },
+        "browser": { "type": "string" },
+        "viewport": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["width", "height"],
+          "properties": {
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "deviceScaleFactor": { "type": "number", "exclusiveMinimum": 0 },
+            "isMobile": { "type": "boolean" }
+          }
+        },
         "locale": { "type": "string" },
         "orientation": { "enum": ["portrait", "landscape"] },
         "colorScheme": { "enum": ["light", "dark", "system"] },

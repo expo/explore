@@ -1,4 +1,4 @@
-import type { RunTarget } from "../types.js";
+import type { Platform, RunTarget } from "../types.js";
 import { appearancePairs, bundleColorSchemes, failedPassOutcome, routeIdOfScreen } from "../capture/appearance.js";
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
@@ -266,7 +266,7 @@ export type CaptureReviewOptions = {
   /** Resolved app identity for the reviewer header; recorded verbatim, never inferred. */
   app?: { version?: string; buildNumber?: string };
   /** The platforms config.yaml captures (this report's platform among them), when more than one. */
-  platforms?: Array<"ios" | "android">;
+  platforms?: Array<Platform>;
   /** The target this report captures, and every target config.yaml captures (this one among them), when more than one. */
   target?: RunTarget;
   targets?: RunTarget[];
@@ -312,7 +312,7 @@ async function constructCaptureReview(options: CaptureReviewOptions, store: Scre
     runId: options.runId, runAttempt: options.runAttempt,
     ...(plan.navigation ? { navigation: plan.navigation } : {}),
     runtime: { projectId: head.bundle.easProjectId ?? "", buildId: head.bundle.easBuildId ?? "", gitCommit: plan.headSha,
-      platform: head.bundle.platform ?? "ios", ...(head.bundle.controller === "argent" ? { controller: "argent" as const } : {}), statusBarBandPercent: statusBarBandPercent(head.bundle.platform),
+      platform: head.bundle.platform ?? "ios", ...(head.bundle.controller ? { controller: head.bundle.controller } : {}), statusBarBandPercent: statusBarBandPercent(head.bundle.platform),
       ...(homeIndicatorBandPercent(head.bundle.platform) > 0 ? { homeIndicatorBandPercent: homeIndicatorBandPercent(head.bundle.platform) } : {}),
       systemRegions: (options.systemRegions ?? systemRegions({ platform: head.bundle.platform })).map((area) => ({ ...area })),
       ...(options.platforms && options.platforms.length > 1 ? { platforms: [...options.platforms] } : {}),

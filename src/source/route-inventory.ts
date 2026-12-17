@@ -1,16 +1,17 @@
 import { discoverExpoRoutes, detectAppDir } from "./route-providers/expo-router.js";
 import { discoverReactNavigation } from "./route-providers/react-navigation.js";
-import { validateSourceRoutes, type SourceRoute } from "../contracts/source-route.js";
+import { validateSourceRoutes, type SourceRoute, type SourceRouteProvider } from "../contracts/source-route.js";
 import { extractSourceNavigation } from "./navigation.js";
 import { validateNavigationGraph, type NavigationGraph } from "../contracts/navigation-graph.js";
 import type { SourceSnapshot } from "./dependency-graph.js";
 
 export type DiscoverRouteOptions = {
-  provider?: "auto" | "expo-router" | "react-navigation";
+  provider?: "auto" | SourceRouteProvider;
   entry?: string;
   scheme?: string;
   parameters?: Record<string, Record<string, string>>;
   platform?: "ios" | "android" | "web";
+  routes?: readonly string[];
 };
 export type RouteInventory = { routes: SourceRoute[]; navigation: NavigationGraph; diagnostics: string[] };
 

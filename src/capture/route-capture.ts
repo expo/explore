@@ -272,7 +272,7 @@ export async function capturePlannedRoutes(options: {
   // On iOS this response describes the controller session, not independent OS foreground proof.
   const controllerApp = () => assertIdentity(controllerData(controller(["appstate", "--level", "full", "--json"]).stdout, "appstate"), capture.bundleId, runtime.controllerDeviceId);
   const verifyOpenedDevice = (result: CommandResult) => {
-    const device = openedSimulatorDevice(result.stdout, capture.bundleId, "capture open", runtime.platform);
+    const device = openedSimulatorDevice(result.stdout, capture.bundleId, "capture open", runtime.platform === "web" ? undefined : runtime.platform);
     // A local simulator is named for Explore and recorded as the model it was created as; its UDID identifies it.
     if (device.deviceId !== runtime.controllerDeviceId
       || (runtime.provider !== "local-simulator" && device.deviceModel !== runtime.deviceModel)) {

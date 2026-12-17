@@ -27,7 +27,7 @@ import { whoamiAccounts } from "../report/preview-deploy.js";
 import { CiError, serializeCiError, toCiError } from "../shared/ci-errors.js";
 import { packageBin } from "../shared/package-paths.js";
 import { assertDecodedPng, solidColour } from "../shared/png-evidence.js";
-import { CONTRACT, type ExploreMap, type Platform } from "../types.js";
+import { CONTRACT, type ExploreMap, type MobilePlatform, type Platform } from "../types.js";
 import { assertEmulatorCompatible, extractIosBundle, inspectArchive, type ArchiveKind, type InspectedArchive, readArchiveIcon } from "./archive.js";
 import { riskOf, runBlackBoxExploration, screenEvidenceKey, type BlackBoxExplorerResult, type BlackBoxFrame, SYSTEM_DIALOG_PACKAGES } from "./explorer.js";
 
@@ -39,7 +39,7 @@ export const BINARY_LIMITS = { maxDurationMinutes: 15, maxScreens: 40, maxAction
 export type BinaryExploreOptions = {
   archive: string;
   output: string;
-  platform?: Platform;
+  platform?: MobilePlatform;
   device?: string;
   bundleId?: string;
   launchUrl?: string;
@@ -81,7 +81,7 @@ export type BinaryExploreResult = {
 /** The command and environment that reach a session's controller: agent-device's CLI with its daemon, or the Argent bridge. */
 type ControllerInvocation = { command: string; environment: NodeJS.ProcessEnv };
 
-async function argentInvocation(connection: SimulatorConnection, work: string, platform: Platform, environment: NodeJS.ProcessEnv, bundleId?: string, device?: string): Promise<ControllerInvocation> {
+async function argentInvocation(connection: SimulatorConnection, work: string, platform: MobilePlatform, environment: NodeJS.ProcessEnv, bundleId?: string, device?: string): Promise<ControllerInvocation> {
   return argentControllerInvocation({ directory: work, connection, platform, environment: baseEnvironment(environment), sourceEnvironment: environment, ...(bundleId ? { bundleId } : {}), ...(device ? { device } : {}) });
 }
 
@@ -142,7 +142,7 @@ const named = (apps: { bundleId: string | undefined; name: string | undefined }[
 };
 
 /** Finds the app to explore when the caller named none: the one the session has in the foreground, else the only user-installed app. */
-export function resolveSessionApp(runner: typeof defaultRunner, connection: SimulatorConnection, work: string, platform: Platform, device: string, controllerSession: string | undefined, environment: NodeJS.ProcessEnv, invocation?: ControllerInvocation): { bundleId: string; name?: string } {
+export function resolveSessionApp(runner: typeof defaultRunner, connection: SimulatorConnection, work: string, platform: MobilePlatform, device: string, controllerSession: string | undefined, environment: NodeJS.ProcessEnv, invocation?: ControllerInvocation): { bundleId: string; name?: string } {
   const run = (args: string[]): Record<string, unknown> | undefined => {
     try {
       const result = runner({ command: invocation?.command ?? agentDeviceLauncher(environment), args: [...args, ...(platform === "ios" ? ["--device", device] : []), "--platform", platform, "--json"], cwd: work, timeoutMs: 60_000,
@@ -223,7 +223,7 @@ function replayPlan(options: Pick<BinaryExploreOptions, "replay" | "provider" | 
 }
 
 /** A replay plan takes the model's place: no model access is checked or used. */
-function replayModel(plan: ReplayPlan, platform: Platform, limits: { maxScreens: number; maxActions: number }) {
+function replayModel(plan: ReplayPlan, platform: MobilePlatform, limits: { maxScreens: number; maxActions: number }) {
   assertReplayFits(plan, platform, { ...limits, maxTurns: turnBudget(limits) });
   const session = createReplaySession(plan, platform);
   return { session, budgetNote: session.budgetNote, provider: "replay" as const, model: "replay plan", auth: "none" as const };
@@ -279,7 +279,7 @@ export type SessionExploreResult = Omit<BinaryExploreResult, "archive" | "sessio
 
 export type ConnectedSessionExploration = {
   connection: SimulatorConnection;
-  platform: Platform;
+  platform: MobilePlatform;
   device: string;
   bundleId: string;
   app: { name: string; version?: string };
@@ -591,7 +591,7 @@ export async function runSessionExploration(options: SessionExploreOptions): Pro
   let runtime: ActiveSimulatorRuntime | undefined;
   let exploration: BlackBoxExplorerResult | undefined;
   let session: SessionExploreResult["session"] | undefined;
-  let platform: Platform = options.platform ?? "ios";
+  let platform: MobilePlatform = options.platform ?? "ios";
   let device = options.device ?? "";
   const app = { name: options.appName ?? options.bundleId ?? "app", bundleId: options.bundleId ?? "app", ...(options.version ? { version: options.version } : {}) };
   const secrets = [environment.EXPO_TOKEN ?? "", connection.daemonAuthToken, ...inputs.values].filter(Boolean);
@@ -606,7 +606,7 @@ export async function runSessionExploration(options: SessionExploreOptions): Pro
       throw binaryError("SESSION_UNAVAILABLE", `Expo Simulators session ${connection.sessionId} cannot be explored: ${lastLine(redactSecrets(error instanceof Error ? error.message : String(error), secrets))}`,
         `Check \`eas simulator:list\`; the session must be in progress, of type ${sessionController}, and match the connection you passed.`, { sessionId: connection.sessionId });
     }
-    platform = info.platform;
+    platform = info.platform as MobilePlatform;
     const candidates = daemonSessions(runner, connection, work, platform, environment).filter(item => !device || item.device === device);
     const devices = new Set(candidates.map(item => item.device));
     if (devices.size > 1) throw binaryError("SESSION_DEVICE_AMBIGUOUS", `The session has agent-device sessions on several devices (${[...devices].join(", ")}).`, "Pass --device with the one the app is installed on.", { devices: [...devices] });
@@ -731,7 +731,7 @@ export async function runBinaryExploration(options: BinaryExploreOptions): Promi
   if (!local && !environment.EXPO_TOKEN?.trim() && !environment.EXPO_SESSION_SECRET?.trim() && !(await easLoggedIn(runner, environment))) {
     throw binaryError("EXPO_LOGIN_REQUIRED", "No Expo Services login was found.", "Run `eas login` or set EXPO_TOKEN, then rerun explore:binary.");
   }
-  const platform = archive.platform;
+  const platform = archive.platform as MobilePlatform;
   const bundleId = options.bundleId ?? archive.bundleId;
   const device = options.device ?? (platform === "ios" ? DEFAULT_IOS_DEVICE : DEFAULT_ANDROID_DEVICE);
   say(`${archive.appName} ${archive.version ?? ""} (${bundleId}, ${platform}, ${(archive.bytes / 1048576).toFixed(0)} MB, sha256 ${archive.sha256.slice(0, 12)})`);

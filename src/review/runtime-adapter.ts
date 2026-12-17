@@ -9,21 +9,24 @@ import type {
   RawInteractionEvidence,
   RuntimeEvidenceInput,
 } from "./runtime-evidence.js";
-import type { ExploreMap, Observation, Screen } from "../types.js";
+import type { ExploreMap, Observation, Platform, Screen, ViewportSpec } from "../types.js";
 import { CAPTURE_OBSERVER_IDENTIFIER } from "../capture/observer.js";
 import { ARGENT_VERSION } from "../shared/argent-version.js";
+import { PLAYWRIGHT_VERSION } from "../shared/playwright-version.js";
 
-/** Strict, non-secret subset written after a successful simulator cleanup. */
+/** Strict, non-secret subset written after a successful simulator or browser cleanup. */
 export type RuntimeExecutionContext = {
-  /** Expo Simulators, or a simulator Explore created on the capturing Mac (`capture.simulator: local`). */
-  provider: "eas-simulator" | "local-simulator";
-  controller: "agent-device" | "argent";
+  /** Expo Simulators, local simulator, or headless Playwright browser for web captures. */
+  provider: "eas-simulator" | "local-simulator" | "playwright-browser";
+  controller: "agent-device" | "argent" | "playwright";
   /** The pinned package of the controller that drove the session. */
-  controllerPackageVersion: typeof AGENT_DEVICE_VERSION | typeof ARGENT_VERSION;
-  easCliVersion: typeof EAS_CLI_VERSION;
-  platform: "ios" | "android";
+  controllerPackageVersion: typeof AGENT_DEVICE_VERSION | typeof ARGENT_VERSION | typeof PLAYWRIGHT_VERSION;
+  easCliVersion?: typeof EAS_CLI_VERSION;
+  platform: Platform;
   deviceModel: string;
   osVersion: string;
+  browser?: string;
+  viewport?: ViewportSpec;
   locale: string;
   orientation: "portrait" | "landscape";
   colorScheme: "light" | "dark" | "system";
@@ -91,11 +94,12 @@ function literal<const Value extends string>(
 
 export function parseRuntimeExecutionContext(value: unknown): RuntimeExecutionContext {
   const context = record(value, "Runtime execution context");
-  exactKeys(context, [
+  const platform = literal(context.platform, ["ios", "android", "web"], "Runtime platform");
+  const requiredKeys = [
     "provider",
     "controller",
     "controllerPackageVersion",
-    "easCliVersion",
+    ...(platform === "web" ? [] : ["easCliVersion"]),
     "platform",
     "deviceModel",
     "osVersion",
@@ -103,26 +107,55 @@ export function parseRuntimeExecutionContext(value: unknown): RuntimeExecutionCo
     "orientation",
     "colorScheme",
     "sessionLifecycle",
-  ], "Runtime execution context", ["colorSchemes"]);
+  ];
+  const optionalKeys = ["colorSchemes", "browser", "viewport", ...(platform === "web" ? ["easCliVersion"] : [])];
+  exactKeys(context, requiredKeys, "Runtime execution context", optionalKeys);
   const colorSchemes = context.colorSchemes === undefined ? undefined : (() => {
     if (!Array.isArray(context.colorSchemes) || context.colorSchemes.length === 0) {
       throw new Error("Runtime color schemes must list at least one appearance");
     }
     return context.colorSchemes.map((entry) => literal(entry, ["light", "dark"], "Runtime color schemes"));
   })();
-  const controller = literal(context.controller, ["agent-device", "argent"], "Runtime controller");
+  const controller = literal(context.controller, ["agent-device", "argent", "playwright"], "Runtime controller");
+  const expectedVersion = controller === "argent"
+    ? ARGENT_VERSION
+    : controller === "playwright"
+      ? PLAYWRIGHT_VERSION
+      : AGENT_DEVICE_VERSION;
+  const easCliVersion = context.easCliVersion === undefined
+    ? undefined
+    : literal(context.easCliVersion, [EAS_CLI_VERSION], "EAS CLI version");
+  const browser = context.browser === undefined ? undefined : safeText(context.browser, "Runtime browser", 128);
+  const viewport = context.viewport === undefined ? undefined : (() => {
+    const vp = record(context.viewport, "Runtime viewport");
+    exactKeys(vp, ["width", "height"], "Runtime viewport", ["deviceScaleFactor", "isMobile"]);
+    if (typeof vp.width !== "number" || !Number.isSafeInteger(vp.width) || vp.width <= 0) throw new Error("Runtime viewport width is invalid");
+    if (typeof vp.height !== "number" || !Number.isSafeInteger(vp.height) || vp.height <= 0) throw new Error("Runtime viewport height is invalid");
+    if (vp.deviceScaleFactor !== undefined && (typeof vp.deviceScaleFactor !== "number" || !Number.isFinite(vp.deviceScaleFactor) || vp.deviceScaleFactor <= 0)) {
+      throw new Error("Runtime viewport deviceScaleFactor is invalid");
+    }
+    if (vp.isMobile !== undefined && typeof vp.isMobile !== "boolean") throw new Error("Runtime viewport isMobile is invalid");
+    return {
+      width: vp.width,
+      height: vp.height,
+      ...(vp.deviceScaleFactor !== undefined ? { deviceScaleFactor: vp.deviceScaleFactor } : {}),
+      ...(vp.isMobile !== undefined ? { isMobile: vp.isMobile } : {}),
+    };
+  })();
   return {
-    provider: literal(context.provider, ["eas-simulator", "local-simulator"], "Runtime provider"),
+    provider: literal(context.provider, ["eas-simulator", "local-simulator", "playwright-browser"], "Runtime provider"),
     controller,
     controllerPackageVersion: literal(
       context.controllerPackageVersion,
-      [controller === "argent" ? ARGENT_VERSION : AGENT_DEVICE_VERSION],
+      [expectedVersion],
       "Controller package version",
     ),
-    easCliVersion: literal(context.easCliVersion, [EAS_CLI_VERSION], "EAS CLI version"),
-    platform: literal(context.platform, ["ios", "android"], "Runtime platform"),
+    ...(easCliVersion !== undefined ? { easCliVersion } : {}),
+    platform,
     deviceModel: safeText(context.deviceModel, "Runtime device model"),
     osVersion: safeText(context.osVersion, "Runtime OS version"),
+    ...(browser !== undefined ? { browser } : {}),
+    ...(viewport !== undefined ? { viewport } : {}),
     locale: safeText(context.locale, "Runtime locale", 64),
     orientation: literal(
       context.orientation,
@@ -296,7 +329,7 @@ export function runtimeEvidenceInputFromMap(
       ? { fixturePersona: map.run.environment.authPersona }
       : {}),
     controllerPackageVersion: execution.controllerPackageVersion,
-    easCliVersion: execution.easCliVersion,
+    ...(execution.easCliVersion !== undefined ? { easCliVersion: execution.easCliVersion } : {}),
   };
   const runtime: EasAgentDeviceRawEvidence = {
     kind: "eas-agent-device-raw",

@@ -1,15 +1,15 @@
-import type { RunTarget } from "../types.js";
+import type { Platform, RunTarget, ViewportSpec } from "../types.js";
 import { parseUnattributedSetting, type UnattributedSetting } from "../capture/unattributed.js";
 import { parseAppearance, type AppearanceSetting } from "../capture/appearance.js";
 import { parseLaunchSetting, type LaunchSetting } from "../capture/launch-capture.js";
 import { parseRouteResetSetting, type RouteResetSetting } from "../capture/route-reset.js";
 import { readFile, realpath, stat } from "node:fs/promises";
-import type { Platform } from "../types.js";
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve, sep } from "node:path";
 import { isAlias, parseDocument, visit } from "yaml";
 import { CiError } from "../shared/ci-errors.js";
 import { isCredentialQueryKey } from "../contracts/source-validation.js";
+import { SOURCE_ROUTE_PROVIDERS, type SourceRouteProvider } from "../contracts/source-route.js";
 import { explorationSecretNames } from "./exploration-inputs.js";
 
 export const DEFAULT_EXPLORE_CONFIG_PATH = ".expo-explore/config.yaml";
@@ -37,26 +37,62 @@ export type CaptureSetupAction = (
 export type ExploreSetupAction = CaptureSetupAction;
 
 export type ExplorePlatform = Platform;
-export const EXPLORE_PLATFORMS: readonly ExplorePlatform[] = ["ios", "android"];
+export const EXPLORE_PLATFORMS: readonly ExplorePlatform[] = ["ios", "android", "web"];
 export const DEFAULT_ANDROID_DEVICE = "pixel_7";
+export const DEFAULT_WEB_DEVICE = "Web";
+export const WEB_BROWSERS = ["chromium", "webkit", "firefox"] as const;
+export type WebBrowser = typeof WEB_BROWSERS[number];
+export const WEB_FRAMEWORKS = ["auto", "static-html", "expo-web", "vite", "nextjs", "react-router", "custom"] as const;
+export type WebFramework = typeof WEB_FRAMEWORKS[number];
+
+export type WebViewportConfig = ViewportSpec & {
+  hasTouch?: boolean;
+  label?: string;
+};
+
+/** Default responsive viewports captured together in one headless Playwright web run. */
+export const DEFAULT_WEB_VIEWPORTS: Record<string, WebViewportConfig> = {
+  mobile: { width: 390, height: 844, deviceScaleFactor: 2, isMobile: true, hasTouch: true, label: "Mobile (390×844)" },
+  tablet: { width: 768, height: 1024, deviceScaleFactor: 2, isMobile: true, hasTouch: true, label: "Tablet (768×1024)" },
+  desktop: { width: 1440, height: 900, deviceScaleFactor: 1, isMobile: false, hasTouch: false, label: "Desktop (1440×900)" },
+};
+
+export type WebConfig = {
+  framework?: WebFramework;
+  browser?: WebBrowser;
+  build?: string;
+  start?: string;
+  staticDir?: string;
+  readyPath?: string;
+  routes?: string[];
+  viewports?: Record<string, WebViewportConfig>;
+  fullPage?: boolean;
+  env?: Record<string, string>;
+};
+
+export type NavigationProviderSetting = "auto" | SourceRouteProvider;
+export const NAVIGATION_PROVIDERS: readonly NavigationProviderSetting[] = ["auto", ...SOURCE_ROUTE_PROVIDERS];
 
 /**
  * One platform's capture target. `platforms.ios` fields default to the flat `app`/`device` fields;
- * `platforms.android` needs its own package and Expo Build profile (an `android.buildType: apk` profile).
+ * `platforms.android` needs its own package and Expo Build profile (an `android.buildType: apk` profile);
+ * `platforms.web` runs headless in Playwright with no native bundleId or Expo Build profile.
  */
 /** The poses a foldable device can be captured in (`fold` in agent-device and Argent). */
 export const DEVICE_POSES = ["closed", "half-open", "open"] as const;
 export type DevicePose = typeof DEVICE_POSES[number];
 
-export type PlatformConfig = { device?: string; bundleId?: string; easProfile?: string };
+export type PlatformConfig = { device?: string; bundleId?: string; easProfile?: string; browser?: WebBrowser; viewport?: WebViewportConfig };
 
 /**
  * One named capture target (`targets.<id>`): a platform's device, optionally in a pose, captured as its own report.
  * Several may share a platform, such as a phone and a foldable, or one foldable closed and open.
  */
 export type TargetConfig = { platform: ExplorePlatform; device?: string; pose?: DevicePose; bundleId?: string; easProfile?: string; label?: string;
+  /** Web target viewport and browser overrides. */
+  viewport?: WebViewportConfig; browser?: WebBrowser;
   /** This target's device controller and simulator, over `capture.controller` and `capture.simulator`. */
-  controller?: "agent-device" | "argent"; simulator?: "eas" | "local" };
+  controller?: "agent-device" | "argent" | "playwright"; simulator?: "eas" | "local" };
 
 /**
  * A target id names directories, report files, CI artifacts and URL parameters, so it is short and plain. `base` and
@@ -73,12 +109,14 @@ export function isTargetId(value: unknown): value is string {
 export type ExploreConfig = {
   mode: "deterministic" | "agent";
   app: { name?: string; platform: ExplorePlatform; bundleId: string; easProfile: string; scheme?: string };
-  navigation: { provider: "auto" | "expo-router" | "react-navigation"; entry?: string };
+  navigation: { provider: NavigationProviderSetting; entry?: string };
   /**
    * `pose` folds a foldable (iPhone Duo) before capture: closed lights the outer display, open the inner one.
    * Absent leaves the device as it starts (closed). It applies to the primary platform's device.
    */
   device: { name: string; pose?: DevicePose };
+  /** Web capture settings: framework, browser, build/serve commands, and responsive viewports. */
+  web?: WebConfig;
   /**
    * Each platform Explore captures, in CI as one matrix job each. Absent: the single platform the
    * flat fields describe. Capture code never reads this map; resolvePlatformConfig flattens it.
@@ -106,15 +144,15 @@ export type ExploreConfig = {
     baselineWaitMinutes?: number;
     /** Where the route observer is bundled into the app, when the config chooses; captureRepack gives the default. */
     repack?: "eas" | "local"; appearance: AppearanceSetting; launch: LaunchSetting; reset: RouteResetSetting; unattributed: UnattributedSetting; readinessSeconds?: number;
-    /** The device controller; absent means agent-device, so configs that never chose one keep their cache recipes. */
-    controller?: "argent";
+    /** The device controller; absent means agent-device (or playwright on web), so mobile configs keep their cache recipes. */
+    controller?: "argent" | "playwright";
     /** Where the app runs: Expo Simulators when absent, or `local`, a simulator Explore creates on this Mac for the run. */
     simulator?: "local" };
   parameters?: Record<string, Record<string, string>>;
   setup?: ExploreSetupAction[];
   agent?: { provider: "openai" | "anthropic"; model: string; instructions?: string };
-  /** Hosted previews: one token-gated Expo Hosting deployment per review, see docs/private-review.md. */
-  report?: { preview?: { hosting: "eas"; /** `expiresAfter` was set; it no longer applies (see IGNORED_EXPIRY). */ expiresAfterIgnored?: true; owner?: string; project?: string };
+  /** Hosted previews: Expo Hosting, GitHub Pages, or self-contained static bundle. */
+  report?: { preview?: { hosting: "eas" | "github-pages" | "static"; /** `expiresAfter` was set; it no longer applies (see IGNORED_EXPIRY). */ expiresAfterIgnored?: true; owner?: string; project?: string; branch?: string; pathPrefix?: string };
     /** `map`: the PR comment draws a Mermaid map of the changed screens and the screens that lead to them. Off by default. */
     comment?: { map: boolean } };
   /**
@@ -212,7 +250,7 @@ function customScheme(value: unknown, label: string): string {
   return result;
 }
 
-function setupActions(value: unknown, scheme?: string): ExploreSetupAction[] {
+function setupActions(value: unknown, scheme?: string, allowWebPaths = false): ExploreSetupAction[] {
   if (!Array.isArray(value) || value.length > 100) fail("setup must be an array with at most 100 actions", "setup");
   return value.map((entry, index) => {
     const label = `setup[${index}]`;
@@ -239,8 +277,11 @@ function setupActions(value: unknown, scheme?: string): ExploreSetupAction[] {
       case "open": {
         exactKeys(action, ["action", "url", "ready", "requiresRoute"], label);
         const url = text(action.url, `${label}.url`, 2048);
+        if (allowWebPaths && url.startsWith("/") && !url.startsWith("//")) {
+          return { action: "open", url, ...checkpoint };
+        }
         let parsed: URL;
-        try { parsed = new URL(url); } catch { return fail(`${label}.url must be an absolute app URL`, `${label}.url`); }
+        try { parsed = new URL(url); } catch { return fail(`${label}.url must be an absolute app URL${allowWebPaths ? " or relative web path starting with /" : ""}`, `${label}.url`); }
         const protocol = parsed.protocol.slice(0, -1).toLowerCase();
         customScheme(protocol, `${label}.url`);
         if (parsed.username || parsed.password || scheme !== undefined && protocol !== scheme) {
@@ -296,13 +337,99 @@ function parameters(value: unknown): Record<string, Record<string, string>> {
   }));
 }
 
+function viewportConfig(value: unknown, label: string): WebViewportConfig {
+  const entry = record(value, label);
+  exactKeys(entry, ["width", "height", "deviceScaleFactor", "isMobile", "hasTouch", "label"], label);
+  const width = boundedInteger(entry.width, `${label}.width`, 160, 7680);
+  const height = boundedInteger(entry.height, `${label}.height`, 160, 7680);
+  let deviceScaleFactor: number | undefined;
+  if (entry.deviceScaleFactor !== undefined) {
+    if (typeof entry.deviceScaleFactor !== "number" || !Number.isFinite(entry.deviceScaleFactor) || entry.deviceScaleFactor <= 0 || entry.deviceScaleFactor > 4) {
+      fail(`${label}.deviceScaleFactor must be a number between 0 and 4`, `${label}.deviceScaleFactor`);
+    }
+    deviceScaleFactor = entry.deviceScaleFactor;
+  }
+  if (entry.isMobile !== undefined && typeof entry.isMobile !== "boolean") fail(`${label}.isMobile must be a boolean`, `${label}.isMobile`);
+  if (entry.hasTouch !== undefined && typeof entry.hasTouch !== "boolean") fail(`${label}.hasTouch must be a boolean`, `${label}.hasTouch`);
+  const viewportLabel = optionalText(entry.label, `${label}.label`, 64);
+  return {
+    width,
+    height,
+    ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
+    ...(entry.isMobile !== undefined ? { isMobile: entry.isMobile } : {}),
+    ...(entry.hasTouch !== undefined ? { hasTouch: entry.hasTouch } : {}),
+    ...(viewportLabel !== undefined ? { label: viewportLabel } : {}),
+  };
+}
+
+function webConfig(value: unknown): WebConfig | undefined {
+  if (value === undefined) return undefined;
+  const input = record(value, "web");
+  exactKeys(input, ["framework", "browser", "build", "start", "staticDir", "readyPath", "routes", "viewports", "fullPage", "env"], "web");
+  const framework = input.framework === undefined ? undefined : literal(input.framework, WEB_FRAMEWORKS, "web.framework");
+  const browser = input.browser === undefined ? undefined : literal(input.browser, WEB_BROWSERS, "web.browser");
+  const build = optionalText(input.build, "web.build", 512);
+  const start = optionalText(input.start, "web.start", 512);
+  const staticDir = input.staticDir === undefined ? undefined
+    : (text(input.staticDir, "web.staticDir", 256) === "." ? "." : repoPath(input.staticDir, "web.staticDir"));
+  const readyPath = optionalText(input.readyPath, "web.readyPath", 512);
+  if (readyPath !== undefined && !readyPath.startsWith("/")) fail("web.readyPath must start with /", "web.readyPath");
+  let routes: string[] | undefined;
+  if (input.routes !== undefined) {
+    if (!Array.isArray(input.routes) || input.routes.length > 500) fail("web.routes must be a list of at most 500 routes", "web.routes");
+    routes = input.routes.map((route, index) => {
+      const value = text(route, `web.routes[${index}]`, 512);
+      if (!value.startsWith("/") || value.startsWith("//")) fail(`web.routes[${index}] must start with /`, `web.routes[${index}]`);
+      return value;
+    });
+  }
+  let viewports: Record<string, WebViewportConfig> | undefined;
+  if (input.viewports !== undefined) {
+    const mapping = record(input.viewports, "web.viewports");
+    const ids = Object.keys(mapping);
+    if (!ids.length || ids.length > 8) fail("web.viewports must define between 1 and 8 viewports", "web.viewports");
+    viewports = {};
+    for (const id of ids) {
+      if (!/^[a-z][a-z0-9-]{0,20}$/.test(id)) fail(`web.viewports.${id} must be lowercase letters, digits, and dashes`, `web.viewports.${id}`);
+      viewports[id] = viewportConfig(mapping[id], `web.viewports.${id}`);
+    }
+  }
+  if (input.fullPage !== undefined && typeof input.fullPage !== "boolean") fail("web.fullPage must be a boolean", "web.fullPage");
+  let env: Record<string, string> | undefined;
+  if (input.env !== undefined) {
+    const mapping = record(input.env, "web.env");
+    env = {};
+    for (const key of Object.keys(mapping).sort()) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key)) fail(`web.env.${key} is not a valid environment variable name`, `web.env.${key}`);
+      if (/(TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_KEY)/i.test(key)) {
+        fail(`web.env.${key} looks like a secret; pass secrets via environment variables instead of config.yaml`, `web.env.${key}`);
+      }
+      env[key] = text(mapping[key], `web.env.${key}`, 2048);
+    }
+  }
+  return {
+    ...(framework !== undefined ? { framework } : {}),
+    ...(browser !== undefined ? { browser } : {}),
+    ...(build !== undefined ? { build } : {}),
+    ...(start !== undefined ? { start } : {}),
+    ...(staticDir !== undefined ? { staticDir } : {}),
+    ...(readyPath !== undefined ? { readyPath } : {}),
+    ...(routes !== undefined ? { routes } : {}),
+    ...(viewports !== undefined ? { viewports } : {}),
+    ...(input.fullPage !== undefined ? { fullPage: input.fullPage } : {}),
+    ...(env !== undefined ? { env } : {}),
+  };
+}
+
 /** Validate and normalize plain data; credential validation is a separate execution gate. */
 export function validateExploreConfig(value: unknown): ExploreConfig {
   const root = record(value, "config");
-  exactKeys(root, ["mode", "app", "navigation", "device", "platforms", "targets", "exploration", "capture", "parameters", "setup", "agent", "report", "ci"], "config");
+  exactKeys(root, ["mode", "app", "navigation", "device", "web", "platforms", "targets", "exploration", "capture", "parameters", "setup", "agent", "report", "ci"], "config");
   const app = record(root.app, "app");
   exactKeys(app, ["name", "platform", "bundleId", "easProfile", "scheme"], "app");
-  const device = record(root.device, "device");
+  const platform = literal(app.platform, EXPLORE_PLATFORMS, "app.platform", "ios");
+  const isWebPrimary = platform === "web";
+  const device = root.device === undefined && isWebPrimary ? { name: DEFAULT_WEB_DEVICE } : record(root.device, "device");
   exactKeys(device, ["name", "pose"], "device");
   const pose = device.pose === undefined ? undefined : literal(device.pose, DEVICE_POSES, "device.pose", "closed");
   const navigation = optionalRecord(root.navigation, "navigation");
@@ -311,17 +438,18 @@ export function validateExploreConfig(value: unknown): ExploreConfig {
   exactKeys(exploration, ["scope", "exclude"], "exploration");
   const capture = optionalRecord(root.capture, "capture");
   exactKeys(capture, ["maxMinutes", "maxActions", "maxSessions", "baselineWaitMinutes", "repack", "appearance", "launch", "reset", "unattributed", "readinessSeconds", "controller", "simulator"], "capture");
-  const controller = literal(capture.controller, ["agent-device", "argent"] as const, "capture.controller", "agent-device");
+  const controller = literal(capture.controller, ["agent-device", "argent", "playwright"] as const, "capture.controller", isWebPrimary ? "playwright" : "agent-device");
   const simulator = literal(capture.simulator, ["eas", "local"] as const, "capture.simulator", "eas");
   const mode = literal(root.mode, ["deterministic", "agent"] as const, "mode", "deterministic");
   const name = optionalText(app.name, "app.name", 128);
   const scheme = app.scheme === undefined ? undefined : customScheme(app.scheme, "app.scheme");
-  const platform = literal(app.platform, EXPLORE_PLATFORMS, "app.platform", "ios");
-  const bundleId = applicationId(app.bundleId, "app.bundleId");
-  const easProfile = profileName(app.easProfile, "app.easProfile");
+  const bundleId = isWebPrimary && app.bundleId === undefined ? "web.local" : applicationId(app.bundleId, "app.bundleId");
+  const easProfile = isWebPrimary && app.easProfile === undefined ? "web" : profileName(app.easProfile, "app.easProfile");
+  const web = webConfig(root.web);
   const platforms = platformsConfig(root.platforms, platform);
   const targets = targetsConfig(root.targets, platform);
   if (platforms && targets) fail("Use targets or platforms, not both", "targets", "Move each platforms entry into targets, with its platform.");
+  const hasWeb = isWebPrimary || Boolean(platforms?.web) || Boolean(targets && Object.values(targets).some(target => target.platform === "web"));
   let agent: ExploreConfig["agent"];
   if (root.agent !== undefined || mode === "agent") {
     const input = record(root.agent, "agent");
@@ -336,6 +464,7 @@ export function validateExploreConfig(value: unknown): ExploreConfig {
   }
   const report = reportConfig(root.report);
   const ci = ciConfig(root.ci);
+  const launch = capture.launch === undefined && isWebPrimary ? "off" : parseLaunchSetting(capture.launch, "capture.launch");
   return {
     mode,
     app: {
@@ -344,10 +473,11 @@ export function validateExploreConfig(value: unknown): ExploreConfig {
       ...(scheme === undefined ? {} : { scheme }),
     },
     navigation: {
-      provider: literal(navigation.provider, ["auto", "expo-router", "react-navigation"] as const, "navigation.provider", "auto"),
+      provider: literal(navigation.provider, NAVIGATION_PROVIDERS, "navigation.provider", "auto"),
       ...(navigation.entry === undefined ? {} : { entry: repoPath(navigation.entry, "navigation.entry") }),
     },
-    device: { name: text(device.name, "device.name", 128), ...(pose === undefined ? {} : { pose }) },
+    device: { name: device.name === undefined && isWebPrimary ? DEFAULT_WEB_DEVICE : text(device.name, "device.name", 128), ...(pose === undefined ? {} : { pose }) },
+    ...(web === undefined ? {} : { web }),
     ...(platforms === undefined ? {} : { platforms }),
     ...(targets === undefined ? {} : { targets }),
     exploration: {
@@ -361,15 +491,15 @@ export function validateExploreConfig(value: unknown): ExploreConfig {
       ...(capture.baselineWaitMinutes === undefined ? {} : { baselineWaitMinutes: boundedInteger(capture.baselineWaitMinutes, "capture.baselineWaitMinutes", 0, 60) }),
       ...(capture.repack === undefined ? {} : { repack: literal(capture.repack, ["eas", "local"] as const, "capture.repack") }),
       appearance: parseAppearance(capture.appearance, "capture.appearance"),
-      launch: parseLaunchSetting(capture.launch, "capture.launch"),
+      launch,
       reset: parseRouteResetSetting(capture.reset, "capture.reset"),
       unattributed: parseUnattributedSetting(capture.unattributed, "capture.unattributed"),
       ...(capture.readinessSeconds !== undefined ? { readinessSeconds: positiveInteger(capture.readinessSeconds, "capture.readinessSeconds") } : {}),
-      ...(controller === "argent" ? { controller } : {}),
+      ...(controller === "argent" || controller === "playwright" ? { controller } : {}),
       ...(simulator === "local" ? { simulator } : {}),
     },
     ...(root.parameters === undefined ? {} : { parameters: parameters(root.parameters) }),
-    ...(root.setup === undefined ? {} : { setup: setupActions(root.setup, scheme) }),
+    ...(root.setup === undefined ? {} : { setup: setupActions(root.setup, scheme, hasWeb) }),
     ...(agent === undefined ? {} : { agent }),
     ...(report === undefined ? {} : { report }),
     ...(ci === undefined ? {} : { ci }),
@@ -393,20 +523,28 @@ function platformsConfig(value: unknown, primary: ExplorePlatform): ExploreConfi
   const mapping = record(value, "platforms");
   exactKeys(mapping, EXPLORE_PLATFORMS, "platforms");
   const entries = EXPLORE_PLATFORMS.filter(platform => mapping[platform] !== undefined);
-  if (!entries.length) fail("platforms must list ios, android, or both", "platforms");
+  if (!entries.length) fail("platforms must list ios, android, web, or any combination", "platforms");
   const result: NonNullable<ExploreConfig["platforms"]> = {};
   for (const platform of entries) {
     const label = `platforms.${platform}`;
     const entry = mapping[platform] === null ? {} : record(mapping[platform], label);
-    exactKeys(entry, ["device", "bundleId", "easProfile"], label);
+    exactKeys(entry, ["device", "bundleId", "easProfile", "browser", "viewport"], label);
     const device = optionalText(entry.device, `${label}.device`, 128);
     const bundleId = entry.bundleId === undefined ? undefined : applicationId(entry.bundleId, `${label}.bundleId`);
     const easProfile = entry.easProfile === undefined ? undefined : profileName(entry.easProfile, `${label}.easProfile`);
-    if (platform !== primary && (bundleId === undefined || easProfile === undefined)) {
+    const browser = entry.browser === undefined ? undefined : literal(entry.browser, WEB_BROWSERS, `${label}.browser`);
+    const viewport = entry.viewport === undefined ? undefined : viewportConfig(entry.viewport, `${label}.viewport`);
+    if (platform !== primary && platform !== "web" && (bundleId === undefined || easProfile === undefined)) {
       fail(`${label} needs bundleId and easProfile`, label,
         `Set ${label}.bundleId to the app's ${platform === "android" ? "android.package" : "ios.bundleIdentifier"} and ${label}.easProfile to an eas.json profile that builds a ${platform === "android" ? "signed APK (android.buildType: apk)" : "simulator app (ios.simulator: true)"}.`);
     }
-    result[platform] = { ...(device === undefined ? {} : { device }), ...(bundleId === undefined ? {} : { bundleId }), ...(easProfile === undefined ? {} : { easProfile }) };
+    result[platform] = {
+      ...(device === undefined ? {} : { device }),
+      ...(bundleId === undefined ? {} : { bundleId }),
+      ...(easProfile === undefined ? {} : { easProfile }),
+      ...(browser === undefined ? {} : { browser }),
+      ...(viewport === undefined ? {} : { viewport }),
+    };
   }
   return result;
 }
@@ -422,21 +560,24 @@ function targetsConfig(value: unknown, primary: ExplorePlatform): ExploreConfig[
     const label = `targets.${id}`;
     if (!isTargetId(id)) fail(`${label}: a target id is lowercase letters, digits and dashes, starts with a letter, and is not base, head or report`, label);
     const entry = record(mapping[id], label);
-    exactKeys(entry, ["platform", "device", "pose", "bundleId", "easProfile", "label", "controller", "simulator"], label);
+    exactKeys(entry, ["platform", "device", "pose", "bundleId", "easProfile", "label", "viewport", "browser", "controller", "simulator"], label);
     const platform = literal(entry.platform, EXPLORE_PLATFORMS, `${label}.platform`);
     const device = optionalText(entry.device, `${label}.device`, 128);
     const pose = entry.pose === undefined ? undefined : literal(entry.pose, DEVICE_POSES, `${label}.pose`);
     const bundleId = entry.bundleId === undefined ? undefined : applicationId(entry.bundleId, `${label}.bundleId`);
     const easProfile = entry.easProfile === undefined ? undefined : profileName(entry.easProfile, `${label}.easProfile`);
     const name = optionalText(entry.label, `${label}.label`, 64);
-    const controller = entry.controller === undefined ? undefined : literal(entry.controller, ["agent-device", "argent"] as const, `${label}.controller`);
+    const viewport = entry.viewport === undefined ? undefined : viewportConfig(entry.viewport, `${label}.viewport`);
+    const browser = entry.browser === undefined ? undefined : literal(entry.browser, WEB_BROWSERS, `${label}.browser`);
+    const controller = entry.controller === undefined ? undefined : literal(entry.controller, ["agent-device", "argent", "playwright"] as const, `${label}.controller`);
     const simulator = entry.simulator === undefined ? undefined : literal(entry.simulator, ["eas", "local"] as const, `${label}.simulator`);
-    if (platform !== primary && (bundleId === undefined || easProfile === undefined)) {
+    if (platform !== primary && platform !== "web" && (bundleId === undefined || easProfile === undefined)) {
       fail(`${label} needs bundleId and easProfile`, label,
         `Set ${label}.bundleId to the app's ${platform === "android" ? "android.package" : "ios.bundleIdentifier"} and ${label}.easProfile to an eas.json profile that builds a ${platform === "android" ? "signed APK (android.buildType: apk)" : "simulator app (ios.simulator: true)"}.`);
     }
     result[id] = { platform, ...(device === undefined ? {} : { device }), ...(pose === undefined ? {} : { pose }), ...(bundleId === undefined ? {} : { bundleId }),
       ...(easProfile === undefined ? {} : { easProfile }), ...(name === undefined ? {} : { label: name }),
+      ...(viewport === undefined ? {} : { viewport }), ...(browser === undefined ? {} : { browser }),
       ...(controller === undefined ? {} : { controller }), ...(simulator === undefined ? {} : { simulator }) };
   }
   return result;
@@ -448,13 +589,42 @@ export function configPlatforms(config: ExploreConfig): ExplorePlatform[] {
   return config.platforms ? EXPLORE_PLATFORMS.filter(platform => config.platforms![platform] !== undefined) : [config.app.platform];
 }
 
-const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android" };
+const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android", web: "Web" };
+
+/** Resolved responsive viewport targets captured in one headless Playwright web job. */
+export type ResolvedWebViewportTarget = {
+  id: string;
+  key: string;
+  platform: "web";
+  label: string;
+  viewport: WebViewportConfig;
+  browser: WebBrowser;
+};
+
+/**
+ * Every responsive viewport a web run captures together (mobile, tablet, desktop by default).
+ * Each produces its own standard target report (`web-mobile`, `web-tablet`, `web-desktop`) inside one CI job.
+ */
+export function webViewportTargets(config: ExploreConfig): ResolvedWebViewportTarget[] {
+  const browser = config.web?.browser ?? "chromium";
+  const viewports = config.web?.viewports ?? DEFAULT_WEB_VIEWPORTS;
+  return Object.entries(viewports).map(([key, viewport]) => ({
+    id: `web-${key}`,
+    key,
+    platform: "web" as const,
+    label: viewport.label ?? `${key[0]!.toUpperCase()}${key.slice(1)} (${viewport.width}×${viewport.height})`,
+    viewport,
+    browser,
+  }));
+}
 
 /** The targets a configuration captures, in order: its `targets`, else one per platform, named after it. */
 export function configTargets(config: ExploreConfig): RunTarget[] {
   if (!config.targets) return configPlatforms(config).map(platform => ({ id: platform, platform, label: PLATFORM_LABELS[platform] }));
   return Object.entries(config.targets).map(([id, target]) => ({ id, platform: target.platform,
-    label: target.label ?? `${target.device ?? (target.platform === config.app.platform ? config.device.name : DEFAULT_ANDROID_DEVICE)}${target.pose ? ` (${target.pose})` : ""}` }));
+    label: target.label ?? (target.platform === "web"
+      ? (target.viewport?.label ?? (target.viewport ? `Web (${target.viewport.width}×${target.viewport.height})` : target.device ?? DEFAULT_WEB_DEVICE))
+      : `${target.device ?? (target.platform === config.app.platform ? config.device.name : DEFAULT_ANDROID_DEVICE)}${target.pose ? ` (${target.pose})` : ""}`) }));
 }
 
 /** The targets with a device pose (foldables): they take the sessions `capture.maxSessions` does not divide evenly. */
@@ -492,12 +662,16 @@ export function resolveTargetConfig(config: ExploreConfig, selection: { target?:
   // A target's own controller and simulator; agent-device and Expo Simulators are the defaults, which leave the config as it was.
   const { controller: _controller, simulator: _simulator, ...capture } = config.capture;
   void _controller; void _simulator;
-  const controller = entry.controller ?? config.capture.controller ?? "agent-device";
+  const controller = entry.controller ?? (entry.platform === "web" ? "playwright" : config.capture.controller ?? "agent-device");
   const simulator = entry.simulator ?? config.capture.simulator ?? "eas";
   return { ...rest, target: chosen,
-    capture: { ...capture, ...(controller === "argent" ? { controller } : {}), ...(simulator === "local" ? { simulator } : {}) },
-    app: { ...config.app, platform: entry.platform, bundleId: entry.bundleId ?? config.app.bundleId, easProfile: entry.easProfile ?? config.app.easProfile },
-    device: { name: entry.device ?? (primary ? config.device.name : DEFAULT_ANDROID_DEVICE),
+    capture: { ...capture, ...(controller === "argent" || controller === "playwright" ? { controller } : {}), ...(simulator === "local" ? { simulator } : {}),
+      ...(entry.platform === "web" ? { launch: "off" as const } : {}) },
+    app: { ...config.app, platform: entry.platform, bundleId: entry.bundleId ?? (entry.platform === "web" ? "web.local" : config.app.bundleId),
+      easProfile: entry.easProfile ?? (entry.platform === "web" ? "web" : config.app.easProfile) },
+    ...(entry.platform === "web" ? { web: { ...config.web, ...(entry.browser ? { browser: entry.browser } : {}),
+      ...(entry.viewport ? { viewports: { [chosen.id.replace(/^web-/, "")]: entry.viewport } } : {}) } } : {}),
+    device: { name: entry.device ?? (entry.platform === "web" ? chosen.label : primary ? config.device.name : DEFAULT_ANDROID_DEVICE),
       // A target's own pose; else the top-level one, which belongs to the primary platform's device.
       ...(entry.pose ? { pose: entry.pose } : primary && !entry.device && config.device.pose ? { pose: config.device.pose } : {}) } };
 }
@@ -528,9 +702,15 @@ export function resolvePlatformConfig(config: ExploreConfig, platform: ExplorePl
   const { platforms: _platforms, ...rest } = config;
   void _platforms;
   return { ...rest,
-    app: { ...config.app, platform, bundleId: entry.bundleId ?? (primary ? config.app.bundleId : fail(`platforms.${platform}.bundleId is required`)),
-      easProfile: entry.easProfile ?? (primary ? config.app.easProfile : fail(`platforms.${platform}.easProfile is required`)) },
-    device: { name: entry.device ?? (primary ? config.device.name : platform === "android" ? DEFAULT_ANDROID_DEVICE : config.device.name),
+    app: { ...config.app, platform,
+      bundleId: entry.bundleId ?? (platform === "web" ? "web.local" : primary ? config.app.bundleId : fail(`platforms.${platform}.bundleId is required`)),
+      easProfile: entry.easProfile ?? (platform === "web" ? "web" : primary ? config.app.easProfile : fail(`platforms.${platform}.easProfile is required`)) },
+    ...(platform === "web" ? {
+      capture: { ...config.capture, controller: "playwright" as const, launch: "off" as const },
+      web: { ...config.web, ...(entry.browser ? { browser: entry.browser } : {}),
+        ...(entry.viewport ? { viewports: { default: entry.viewport } } : {}) },
+    } : {}),
+    device: { name: entry.device ?? (platform === "web" ? DEFAULT_WEB_DEVICE : primary ? config.device.name : platform === "android" ? DEFAULT_ANDROID_DEVICE : config.device.name),
       // A pose belongs to the primary platform's device; the other platform's device starts as it is.
       ...(primary && config.device.pose ? { pose: config.device.pose } : {}) } };
 }
@@ -547,9 +727,11 @@ export function withRunOverrides(config: ExploreConfig, overrides: { scope?: str
     result = { ...result, capture: { ...result.capture, repack: overrides.repack } };
   }
   if (overrides.controller !== undefined) {
-    if (overrides.controller !== "agent-device" && overrides.controller !== "argent") fail("--controller must be agent-device or argent", "--controller");
+    if (overrides.controller !== "agent-device" && overrides.controller !== "argent" && overrides.controller !== "playwright") {
+      fail("--controller must be agent-device, argent, or playwright", "--controller");
+    }
     const { controller: _previous, ...capture } = result.capture;
-    result = { ...result, capture: { ...capture, ...(overrides.controller === "argent" ? { controller: "argent" as const } : {}) } };
+    result = { ...result, capture: { ...capture, ...(overrides.controller === "argent" || overrides.controller === "playwright" ? { controller: overrides.controller } : {}) } };
   }
   if (overrides.simulator !== undefined) {
     if (overrides.simulator !== "eas" && overrides.simulator !== "local") fail("--simulator must be eas or local", "--simulator");
@@ -577,7 +759,7 @@ export function captureRepack(config: ExploreConfig): "eas" | "local" {
  * no other one shares an app with gets just itself.
  */
 export function hostedRepackPeers(config: ExploreConfig, selected: ExploreConfig, overrides: Parameters<typeof withRunOverrides>[1] = {}): string[] {
-  if (captureRepack(selected) !== "eas" || !selected.target) return [];
+  if (selected.app.platform === "web" || captureRepack(selected) !== "eas" || !selected.target) return [];
   const sameApp = (other: ExploreConfig) => other.app.platform === selected.app.platform && other.app.easProfile === selected.app.easProfile
     && other.app.bundleId === selected.app.bundleId && captureRepack(other) === "eas";
   return configTargets(config).filter(target => target.id === selected.target!.id || sameApp(withRunOverrides(resolveTargetConfig(config, { target: target.id }), overrides)))
@@ -633,7 +815,8 @@ function commentConfig(value: unknown): NonNullable<ExploreConfig["report"]>["co
 function previewConfig(value: unknown): NonNullable<ExploreConfig["report"]>["preview"] {
   if (value === undefined) return undefined;
   const preview = record(value, "report.preview");
-  exactKeys(preview, ["hosting", "expiresAfter", "owner", "project"], "report.preview");
+  exactKeys(preview, ["hosting", "expiresAfter", "owner", "project", "branch", "pathPrefix"], "report.preview");
+  const hosting = literal(preview.hosting, ["eas", "github-pages", "static"] as const, "report.preview.hosting");
   const owner = optionalText(preview.owner, "report.preview.owner", 64);
   if (owner !== undefined && !/^[a-z0-9][a-z0-9_-]*$/.test(owner)) {
     fail("report.preview.owner must be an Expo account name, as shown by eas whoami", "report.preview.owner");
@@ -642,12 +825,22 @@ function previewConfig(value: unknown): NonNullable<ExploreConfig["report"]>["pr
   if (project !== undefined && !/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(project)) {
     fail("report.preview.project must be a lowercase Expo Services project slug", "report.preview.project");
   }
+  const branch = optionalText(preview.branch, "report.preview.branch", 64);
+  if (branch !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch)) {
+    fail("report.preview.branch must be a valid Git branch name", "report.preview.branch");
+  }
+  const pathPrefix = optionalText(preview.pathPrefix, "report.preview.pathPrefix", 128);
+  if (pathPrefix !== undefined && (pathPrefix.startsWith("/") || pathPrefix.includes("..") || !/^[A-Za-z0-9._/-]+$/.test(pathPrefix))) {
+    fail("report.preview.pathPrefix must be a safe relative path prefix", "report.preview.pathPrefix");
+  }
   return {
-    hosting: literal(preview.hosting, ["eas"] as const, "report.preview.hosting"),
+    hosting,
     // Accepted from configs written before Explore stopped setting an expiry; the commands that host say it is ignored.
     ...(preview.expiresAfter === undefined ? {} : { expiresAfterIgnored: true as const }),
     ...(owner === undefined ? {} : { owner }),
     ...(project === undefined ? {} : { project }),
+    ...(branch === undefined ? {} : { branch }),
+    ...(pathPrefix === undefined ? {} : { pathPrefix }),
   };
 }
 

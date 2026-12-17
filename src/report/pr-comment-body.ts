@@ -32,7 +32,7 @@ export type PublicCommentState = {
     appName?: string;
     appVersion?: string;
     appBuildNumber?: string;
-    platform: "ios" | "android";
+    platform: "ios" | "android" | "web";
     easProfile: string;
     easBuildId?: string;
     reusedEasBuild?: boolean;

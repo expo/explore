@@ -259,6 +259,7 @@ async function easChecks(project: string, config: ExploreConfig, run: DoctorRun,
   const checkedEnvironments = new Set<string>();
   for (const target of resolvedTargets(config)) {
     const { platform, easProfile, bundleId } = target.app;
+    if (platform === "web") continue;
     const resolved = run(eas, ["config", "--platform", platform, "--profile", easProfile, "--json", "--non-interactive"], project);
     if (resolved.status !== 0) {
       checks.push({ step: 2, id: "eas-profile", status: "fail", code: "EAS_CONFIG_FAILED", message: `eas config failed for profile ${easProfile} (${platform}): ${lastLine(resolved.stderr || resolved.stdout)}`,
@@ -488,6 +489,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
     const eas = JSON.parse(await readFile(join(project, "eas.json"), "utf8")) as Record<string, unknown>;
     for (const target of resolvedTargets(config)) {
       const { platform, easProfile } = target.app;
+      if (platform === "web") continue;
       const requirement = platform === "ios" ? "ios.simulator: true" : "android.buildType: apk";
       if (!simulatorProfiles(eas, platform).includes(easProfile)) throw new CiError({ code: platform === "ios" ? "EAS_PROFILE_NOT_SIMULATOR" : "EAS_PROFILE_NOT_APK", stage: "preflight",
         message: `eas.json profile ${easProfile} is missing or does not set ${requirement}.`,
