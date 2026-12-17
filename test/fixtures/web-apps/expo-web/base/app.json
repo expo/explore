@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "Explore Expo Web Fixture",
+    "slug": "explore-expo-web-fixture",
+    "scheme": "explorefixture",
+    "version": "1.0.0",
+    "userInterfaceStyle": "automatic",
+    "platforms": ["ios", "android", "web"],
+    "web": { "bundler": "metro", "output": "single" },
+    "plugins": ["expo-router"],
+    "experiments": { "typedRoutes": false }
+  }
+}
