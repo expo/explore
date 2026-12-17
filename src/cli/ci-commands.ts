@@ -343,7 +343,9 @@ export async function configPlatforms(): Promise<void> {
 export async function configTargetList(): Promise<void> {
   const config = await readExploreConfig(flag("project") ?? process.cwd(), flag("config") ?? DEFAULT_EXPLORE_CONFIG_PATH);
   const targets = configTargets(config);
-  const webBrowsers = [...new Set(configuredWebViewports(config).map(target => target.browser))];
+  // Matrix jobs can select individual targets even when a grouped web capture would be invalid.
+  const webBrowsers = [...new Set(targets.filter(target => target.platform === "web")
+    .map(target => resolveTargetConfig(config, { target: target.id }).web?.browser ?? "chromium"))];
   output({ ok: true, targets, ...(webBrowsers.length ? { webBrowsers } : {}),
     maxParallel: maxParallelTargets(config.capture.maxSessions, targets.length) });
 }

@@ -843,6 +843,52 @@ test("React Router shares the entry and nested shell imports without sharing sib
   }
 });
 
+test("an inline React Router screen tracks a reused route component without changing its siblings", () => {
+  const baseFiles = new Map([
+    ["index.html", '<script type="module" src="/src/main.jsx"></script>'],
+    ["src/main.jsx", `
+      import { createBrowserRouter } from "react-router-dom";
+      import Products from "./Products";
+      import About from "./About";
+      const Home = () => <main><Products /></main>;
+      export const router = createBrowserRouter([
+        { path: "/", Component: Home },
+        { path: "/products", Component: Products },
+        { path: "/about", Component: About },
+      ]);
+    `],
+    ["src/Products.jsx", "export default () => <h1>Products</h1>;"],
+    ["src/About.jsx", "export default () => <h1>About</h1>;"],
+  ]);
+  const headFiles = new Map(baseFiles).set("src/Products.jsx", "export default () => <h1>Sale</h1>;");
+  const plan = createSourceCapturePlan({
+    baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
+    changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web",
+  });
+  assert.deepEqual(plan.surfaces.filter(row => row.headCapture).map(row => row.headSurface.path).sort(), ["/", "/products"]);
+});
+
+test("Next.js keeps one comparison when a page moves between routers", () => {
+  const baseFiles = new Map([
+    ["package.json", JSON.stringify({ dependencies: { next: "*" } })],
+    ["app/page.tsx", "export default () => <main>Home</main>;"],
+    ["pages/pricing.tsx", "export default () => <main>Old</main>;"],
+  ]);
+  const headFiles = new Map(baseFiles);
+  headFiles.delete("pages/pricing.tsx");
+  headFiles.set("app/(site)/pricing/page.tsx", "export default () => <main>New</main>;");
+  const plan = createSourceCapturePlan({
+    baseSha: BASE_SHA, headSha: HEAD_SHA, baseFiles, headFiles,
+    changedFiles: diffSnapshots(baseFiles, headFiles), platform: "web",
+  });
+  const changed = plan.surfaces.filter(row => row.baseCapture || row.headCapture);
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0].status, "modified");
+  assert.equal(changed[0].baseSurface.provider, "nextjs-pages");
+  assert.equal(changed[0].headSurface.provider, "nextjs-app");
+  assert.equal(changed[0].baseCapture && changed[0].headCapture, true);
+});
+
 test("auto discovers both Next.js routers and scopes changes to the affected route", () => {
   const baseFiles = new Map([
     ["package.json", JSON.stringify({ dependencies: { next: "*" } })],

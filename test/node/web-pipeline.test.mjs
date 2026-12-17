@@ -12,6 +12,7 @@ import { tsImport } from "tsx/esm/api";
 import { webFixture } from "../fixtures/web-apps/manifest.mjs";
 
 const { runExploreSetup } = await tsImport("../../src/config/setup.ts", import.meta.url);
+const { configuredWebViewports, parseExploreConfig } = await tsImport("../../src/config/explore-config.ts", import.meta.url);
 const { installCiFiles, WEB_WORKFLOW_FILES } = await tsImport("../../src/ci/workflow-install.ts", import.meta.url);
 const { readRouteEntry } = await tsImport("../../src/ci/route-entry.ts", import.meta.url);
 const { runDoctor, runCaptureCheck } = await tsImport("../../src/ci/doctor.ts", import.meta.url);
@@ -387,6 +388,36 @@ test("web workflow installs each configured browser once, including target overr
   assert.deepEqual(await list({ web: { browser: "firefox" }, targets: {
     first: { platform: "web" }, second: { platform: "web", browser: "webkit" }, third: { platform: "web" },
   } }), ["firefox", "webkit"]);
+});
+
+test("grouped web capture checks the expanded target limit before launching a browser", () => {
+  const targets = {
+    chrome: { platform: "web" }, fox: { platform: "web", browser: "firefox" },
+    safari: { platform: "web", browser: "webkit" },
+  };
+  const config = parseExploreConfig(yamlStringify({ app: { platform: "web" }, targets }));
+  assert.throws(() => configuredWebViewports(config), /9.*at most 8/);
+  const viewport = { width: 800, height: 600 };
+  const eight = parseExploreConfig(yamlStringify({ app: { platform: "web" }, targets: {
+    ...targets, safari: { ...targets.safari, viewport }, tablet: { platform: "web", viewport: { width: 768, height: 1024 } },
+  } }));
+  assert.equal(configuredWebViewports(eight).length, 8);
+});
+
+test("web viewport collisions do not prevent listing the native matrix", async t => {
+  const project = await mkdtemp(join(tmpdir(), "explore-target-list-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  await mkdir(join(project, ".expo-explore"));
+  const yaml = yamlStringify({ app: { platform: "web" }, targets: {
+    phone: { platform: "ios", bundleId: "com.example.app", easProfile: "preview" },
+    chrome: { platform: "web" },
+    "chrome-mobile": { platform: "web", viewport: { width: 390, height: 844 } },
+  } });
+  await writeFile(join(project, ".expo-explore/config.yaml"), yaml);
+  assert.throws(() => configuredWebViewports(parseExploreConfig(yaml)), /duplicate viewport IDs/);
+  const result = spawnSync(process.execPath, ["dist/cli.js", "config:targets", "--project", project], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).targets.map(target => target.id), ["phone", "chrome", "chrome-mobile"]);
 });
 
 test("local web review keeps lockfile-free checkouts clean and skips builds for documentation changes", async t => {

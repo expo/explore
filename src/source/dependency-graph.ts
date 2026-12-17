@@ -295,7 +295,7 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
 
   return {
     routes: routes.map((surface) => {
-      const visited = new Set<string>(surface.provider === "react-router" ? reactRouterShared : []);
+      const visited = new Set<string>();
       const pending = [surface.routeFile, ...surface.sourceFiles];
       let directory = posix.dirname(surface.routeFile);
       while (directory !== "." && directory !== "/") {
@@ -326,6 +326,11 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
         if (visited.has(path)) continue;
         visited.add(path);
         pending.push(...imports(path));
+      }
+      // An inline screen can live in the browser entry itself. Walk its own
+      // imports before adding shell files, which stop at registered screens.
+      if (surface.provider === "react-router") {
+        for (const path of reactRouterShared) visited.add(path);
       }
       return { ...surface, sourceFiles: [...visited].sort() };
     }),

@@ -102,6 +102,8 @@ Setup writes `.expo-explore/config.yaml`. Explore finds routes in plain HTML (no
 
 With a web-only config, `node "$EXPLORE" setup --workflows` writes `.github/workflows/explore-web-review.yml`. The workflow installs the CLI's exact version from npm. **Wait for a release with web support** and regenerate the workflow with that version before enabling CI.
 
+One web report can include up to eight browser and viewport combinations. Each named web target uses all three default sizes unless you set its own `viewport` or customize `web.viewports`. For example, to test three browsers in one report, choose two sizes for each.
+
 1. Merge the config and workflow into the default branch. Commit the lockfile if your app needs dependencies. Explore reviews open, non-draft PRs from the same repository by authors with write access or listed in `ci.trustedAuthors`.
 2. In **Settings → Pages**, choose **Deploy from a branch**, then `gh-pages` and `/ (root)`. If the branch doesn't exist yet, let the first review push it, select it and rerun the workflow.
 3. Allow the publish job's `GITHUB_TOKEN` to use `contents: write`, `pages: write`, `pull-requests: write` and `actions: read`. The capture job has read-only permissions. The publish job pushes the static Viewer to `explore/pr-<number>/`, requests a Pages build and updates the PR comment once GitHub confirms the deployment.

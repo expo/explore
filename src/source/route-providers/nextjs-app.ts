@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import ts from "typescript";
 import type { SourceRoute } from "../../contracts/source-route.js";
+import { nextRouteId } from "./nextjs-id.js";
 
 export type NextAppRouteOptions = {
   entry?: string;
@@ -15,11 +15,6 @@ const INTERCEPTING_SEGMENT = /^(?:\(\.\)|\(\.\.\)|\(\.\.\)\(\.\.\)|\(\.\.\.\))/;
 const VALID_PARAM_NAME = /^[A-Za-z0-9_]{1,256}$/;
 
 const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-
-function nextAppRouteId(identity: string): string {
-  const slug = identity.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 72) || "index";
-  return `nextjs-app-${slug}-${createHash("sha256").update(`nextjs-app:${identity}`).digest("hex").slice(0, 12)}`;
-}
 
 function normalizeEntry(entry: string): string {
   return posix.normalize(entry.replaceAll("\\", "/")).replace(/^\.\//, "").replace(/\/$/, "");
@@ -184,7 +179,7 @@ export function discoverNextAppRoutes(
     const collided = (patternCounts.get(pattern) ?? 0) > 1;
     if (collided) diagnostics.push(`Duplicate Next.js App Router route pattern: ${pattern}`);
     const logicalPath = collided ? (rawSegments.length ? `/${rawSegments.join("/")}` : `/${routeFile}`) : pattern;
-    const id = nextAppRouteId(logicalPath);
+    const id = nextRouteId(logicalPath);
     const resolved = resolveDynamicPattern(pattern, logicalPath, id, options.parameters, diagnostics);
     routes.push({
       id,

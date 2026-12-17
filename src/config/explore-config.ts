@@ -628,6 +628,10 @@ export function configuredWebViewports(config: ExploreConfig): ResolvedWebViewpo
   if (new Set(targets.map(target => target.id)).size !== targets.length) {
     fail("Web targets expand to duplicate viewport IDs", "targets", "Give each web target a distinct, shorter id.");
   }
+  if (targets.length > 8) {
+    fail(`Web targets expand to ${targets.length} viewports, but a report supports at most 8`, "targets",
+      "Reduce web.viewports or set a single viewport on individual web targets.");
+  }
   return targets;
 }
 
