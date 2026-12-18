@@ -351,20 +351,20 @@ function readSnapshot(directory: string, map: ExploreMap, observationId: string)
   if (!path.startsWith(resolve(directory) + sep)) return undefined;
   try {
     if (statSync(path).size > 32 * 1024 * 1024) return undefined;
-    const value = JSON.parse(readFileSync(path, "utf8")) as { data?: { snapshotQuality?: { backend?: unknown }; nodes?: unknown } };
+    const value = JSON.parse(readFileSync(path, "utf8")) as { exploreFieldSampleSha256?: unknown; data?: { snapshotQuality?: { backend?: unknown }; nodes?: unknown } };
     const nodes = Array.isArray(value.data?.nodes) ? value.data.nodes as Record<string, unknown>[] : undefined;
     if (!nodes || !nodes.every(node => node && typeof node === "object")) return undefined;
-    return { nodes, backend: value.data?.snapshotQuality?.backend };
+    return { nodes, fieldSample: value.exploreFieldSampleSha256, backend: value.data?.snapshotQuality?.backend };
   } catch {
     return undefined;
   }
 }
 
-function screenNodes(side: PublicEvidenceSide, id: string) {
+function screenSnapshot(side: PublicEvidenceSide, id: string) {
   const map = side.map;
   const ids = map?.screens.find(screen => screen.id === id)?.observationIds;
   if (!map || ids?.length !== 1) return undefined;
-  return readSnapshot(side.directory, map, ids[0]!)?.nodes;
+  return readSnapshot(side.directory, map, ids[0]!);
 }
 
 /**
@@ -584,7 +584,7 @@ export async function assessPublicEvidence(options: {
     const raw = await measure(basePath, headPath);
     const frames = systemBandFrameLoader(raw, threshold);
     const { measurement: app, ignoredStatusBar: ignoredTop, ignoredHomeIndicator: ignoredBottom } = ignoreSystemRegions(raw, system, frames);
-    const measurement = caretOnly(app, () => [screenNodes(options.base, baseId), screenNodes(options.head, id)], frames)
+    const measurement = caretOnly(app, () => [screenSnapshot(options.base, baseId), screenSnapshot(options.head, id)], frames)
       ? { ...app, match: true, differentPixels: 0, mismatchPercentage: 0, regions: [] }
       : app;
     const assessment = assessVisualMeasurements({

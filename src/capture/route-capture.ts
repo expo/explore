@@ -6,14 +6,15 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { assertDecodedPng, frameChangedForTap, type DecodedFrame } from "../shared/png-evidence.js";
+import { fieldDigest, focusedField, screenSpace } from "./screen-space.js";
+import { assertDecodedPng, decodePng, frameChangedForTap, type DecodedFrame } from "../shared/png-evidence.js";
 import type { AgentAcceptedFrame, CaptureBundle } from "../contracts/capture.js";
 import type { ExploreMap } from "../types.js";
 import { ExploreStore, recordObservation } from "../map/store.js";
 import { parseControllerOutput } from "./controller-output.js";
 import type { SourceRoute } from "../contracts/source-route.js";
 import { CiError, serializeCiError, toCiError } from "../shared/ci-errors.js";
-import { type CaptureSetupSnapshot, credentialSavePromptDecline, describeSetupAction, executeCaptureSetup, setupReadinessHolds } from "./setup-actions.js";
+import { type CaptureSetupSnapshot, credentialSavePromptDecline, describeSetupAction, executeCaptureSetup, isKeyboardNode, setupReadinessHolds } from "./setup-actions.js";
 import { silentProgress } from "../shared/progress.js";
 import { silentTimings, type Timings } from "../shared/timings.js";
 import type { CaptureSetupReady } from "../config/explore-config.js";
@@ -121,23 +122,7 @@ export function verifiedCaptureLabels(nodes: readonly Record<string, unknown>[],
   }));
 }
 
-/**
- * The full-screen logical space a screenshot shows: the one Application node at the origin whose aspect is the image's,
- * at any pixel density. Failing that, the one whose aspect is the image's transpose (`transposed`): the image is then the
- * screen turned a quarter. A square screen matches both ways and is read upright. `slack` is how many image pixels the
- * root, scaled to the image, may miss it by; capture asks for an exact match.
- */
-export function screenSpace(nodes: readonly Record<string, unknown>[], image: { width: number; height: number }, slack = 0): { width: number; height: number; transposed: boolean } | undefined {
-  const roots = (transposed: boolean) => nodes.filter(node => node.type === "Application" && isRecord(node.rect)
-    && node.rect.x === 0 && node.rect.y === 0 && typeof node.rect.width === "number" && typeof node.rect.height === "number"
-    && Number.isFinite(node.rect.width) && Number.isFinite(node.rect.height) && node.rect.width > 0 && node.rect.height > 0
-    && Math.abs(transposed ? node.rect.width * image.width - node.rect.height * image.height : node.rect.width * image.height - node.rect.height * image.width) <= slack * node.rect.height);
-  const upright = roots(false), turned = upright.length ? [] : roots(true);
-  const matched = upright.length ? upright : turned;
-  if (matched.length !== 1) return undefined;
-  const rect = matched[0]!.rect as { width: number; height: number };
-  return { width: rect.width, height: rect.height, transposed: turned.length === 1 };
-}
+export { screenSpace } from "./screen-space.js";
 
 /**
  * A swipe that closes a presented sheet, or undefined when the snapshot does not prove a sheet.
@@ -577,6 +562,44 @@ export async function capturePlannedRoutes(options: {
     appendFileSync(join(diagnostics, "keyboard.jsonl"), `${JSON.stringify({ ...(route ? { route } : { phase: "agent-observe" }), outcome: settle.outcome,
       reads: settle.reads, elapsedMs, at: new Date(clock()).toISOString() })}\n`, { mode: 0o600 });
   };
+  // Sample a focused input again about half a blink cycle later. Only the field digest
+  // travels with the original snapshot. Never publish the second screenshot.
+  const sampleField = async (directory: string, png: Buffer, nodes: readonly Record<string, unknown>[], startedAt: number,
+    take: (path: string) => Promise<unknown> | CommandResult, signal?: AbortSignal) => {
+    const image = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+    const field = focusedField(nodes, image);
+    if (!field || deadline - clock() < 3_000) return;
+    const path = join(directory, "field-sample.png");
+    try {
+      const delay = Math.max(0, 450 - (clock() - startedAt));
+      if (capture.sleep) capture.sleep(delay);
+      else await sleep(delay, undefined, { signal });
+      await writeFile(path, "", { flag: "wx", mode: 0o600 });
+      await take(path);
+      const info = await lstat(path);
+      if (!info.isFile() || info.nlink !== 1 || info.size > 30 * 1024 * 1024) return;
+      const sample = await readFile(path);
+      if (sample.length < 24 || sample.readUInt32BE(16) !== image.width || sample.readUInt32BE(20) !== image.height) return;
+      assertDecodedPng(sample, "Focused field sample");
+      const frame = decodePng(sample);
+      if (frame) return { field, digest: fieldDigest(frame, field) };
+    } catch (error) {
+      // A missed sample leaves the diff visible. Cancellation and controller failures
+      // that invalidate the session must still stop the capture.
+      if (signal?.aborted || readRecovery.terminalFailure || wedgedControllerReadFailure(error)
+        || error instanceof CiError && ["CAPTURE_BUDGET_EXHAUSTED", "CONTROLLER_RUNNER_WEDGED", "RUNNER_WEDGED",
+          "CONTROLLER_IDENTITY_MISMATCH", "CONTROLLER_RECOVERY_UNVERIFIED"].includes(error.code)) throw error;
+    } finally { await rm(path, { force: true }); }
+    return undefined;
+  };
+  const savedSnapshot = (raw: string, sample: Awaited<ReturnType<typeof sampleField>>, png: Buffer, nodes: readonly Record<string, unknown>[]) => {
+    const value = redactValue(JSON.parse(raw)) as Record<string, unknown>;
+    delete value.exploreFieldSampleSha256;
+    if (sample && JSON.stringify(sample.field) === JSON.stringify(focusedField(nodes, { width: png.readUInt32BE(16), height: png.readUInt32BE(20) }))) {
+      value.exploreFieldSampleSha256 = sample.digest;
+    }
+    return JSON.stringify(value);
+  };
   const attempted = new Set<string>();
   const captureCurrent = async (route: SourceRoute, attempt: number, before?: readonly Record<string, unknown>[],
     unattributed?: NonNullable<CaptureBundle["outcomes"][string]["observed"]> & { message: string }) => {
@@ -593,11 +616,14 @@ export async function capturePlannedRoutes(options: {
       const screenshot = join(temporary, "screen.png");
       await writeFile(screenshot, "", { flag: "wx", mode: 0o600 });
       const recycledBeforeScreenshot = readRecovery.recycleUsed === true;
+      const shotStarted = clock();
       controller(["screenshot", screenshot, "--level", "full", "--json"]);
       const imageInfo = await lstat(screenshot);
       if (!imageInfo.isFile() || imageInfo.isSymbolicLink() || imageInfo.nlink !== 1 || imageInfo.size > 30 * 1024 * 1024) throw captureError("INVALID_SCREENSHOT", "Capture did not produce a bounded regular PNG file.");
       const png = await readFile(screenshot);
       assertDecodedPng(png, "Capture screenshot");
+      const sample = unattributed ? undefined : await sampleField(temporary, png, accepted, shotStarted,
+        path => controller(["screenshot", path, "--level", "full", "--json"], false, 2_000));
       const width = png.readUInt32BE(16);
       const height = png.readUInt32BE(20);
       runtime.orientation = width > height ? "landscape" : "portrait";
@@ -621,7 +647,7 @@ export async function capturePlannedRoutes(options: {
         throw captureError("CAPTURE_NOT_SETTLED", "The screen kept changing while it was captured.", true);
       }
       const accessibility = join(temporary, "accessibility.json");
-      const safeRaw = JSON.stringify(redactValue(JSON.parse(raw)));
+      const safeRaw = savedSnapshot(raw, sample, png, confirmed);
       await writeFile(accessibility, safeRaw, { flag: "wx", mode: 0o600 });
       const parsed = parseControllerOutput("agent-device", safeRaw);
       const transaction = structuredClone(map);
@@ -684,7 +710,7 @@ export async function capturePlannedRoutes(options: {
     const rejectedReadiness = new Map<string, Awaited<ReturnType<NonNullable<CiAgentRuntimeOptions["assessCapture"]>>>>();
     const discard = async () => { const previous = candidate; candidate = undefined; if (previous) await rm(previous.directory, { recursive: true, force: true }); };
     const liveSignal = (signal: AbortSignal) => AbortSignal.any([signalController.signal, signal]);
-    const command = async (args: string[], signal: AbortSignal, allowFailure = false): Promise<CommandResult> => {
+    const command = async (args: string[], signal: AbortSignal, allowFailure = false, timeoutMs = Infinity): Promise<CommandResult> => {
       const activeSignal = liveSignal(signal);
       activeSignal.throwIfAborted();
       const remaining = deadline - clock();
@@ -693,7 +719,7 @@ export async function capturePlannedRoutes(options: {
       if (mutates) actions += 1;
       let result: CommandResult;
       try {
-        result = await runControllerReadAsync({ args, deadlineMs: deadline, timeoutMs: remaining, now: clock,
+        result = await runControllerReadAsync({ args, deadlineMs: deadline, timeoutMs: Math.min(remaining, timeoutMs), now: clock,
         recovery: readRecovery, signal: activeSignal, onRemoteDaemonRetry: recordDaemonRetry, run: async timeoutMs => {
           const request = { command: capture.agentDeviceCommand,
             args: [...args, "--session", CONTROLLER_SESSION, ...deviceArgs(runtime), "--platform", runtime.platform],
@@ -899,12 +925,16 @@ export async function capturePlannedRoutes(options: {
         const path = join(directory, "screen.png");
         await writeFile(path, "", { flag: "wx", mode: 0o600 });
         const recycled = readRecovery.recycleUsed === true;
+        const shotStarted = clock();
         await command(["screenshot", path, "--normalize-status-bar", "--level", "full", "--json"], signal);
         const capturedAt = new Date(clock()).toISOString();
         const info = await lstat(path);
         if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 10 * 1024 * 1024) throw captureError("INVALID_SCREENSHOT", "The agent observation did not produce a bounded regular image.");
         const png = await readFile(path); assertDecodedPng(png, "Agent observation screenshot");
         screenshotReady = true;
+        // Agent observations with the software keyboard up cannot be accepted as review frames.
+        const sample = before.nodes.some(isKeyboardNode) ? undefined : await sampleField(directory, png, before.nodes, shotStarted,
+          file => command(["screenshot", file, "--normalize-status-bar", "--level", "full", "--json"], signal, false, 2_000), liveSignal(signal));
         await appIdentity(signal);
         const after = await readSnapshot(signal);
         try { assertSafeScreenshot(after.snapshot.nodes); }
@@ -918,7 +948,7 @@ export async function capturePlannedRoutes(options: {
         }
         const imageSha256 = createHash("sha256").update(png).digest("hex"), id = randomUUID();
         candidate = { id, directory, screenshot: path, png, imageSha256, capturedAt, before: structuredClone(before),
-          snapshot: structuredClone(after.snapshot), raw: JSON.stringify(redactValue(JSON.parse(after.raw))), width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+          snapshot: structuredClone(after.snapshot), raw: savedSnapshot(after.raw, sample, png, after.snapshot.nodes), width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
         retained = true;
         return { snapshot: after.snapshot, frameId: id, image: png.toString("base64"), imageSha256, capturedAt };
       } catch (error) {

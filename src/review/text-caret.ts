@@ -1,35 +1,11 @@
-import { isFocusedTextInput } from "../capture/keyboard.js";
-import { screenSpace } from "../capture/route-capture.js";
+import { fieldDigest, focusedField } from "../capture/screen-space.js";
 import type { DecodedFrame } from "../shared/png-evidence.js";
 import type { ScreenshotDiffMeasurement } from "./visual-evidence.js";
 
 type Nodes = readonly Record<string, unknown>[];
 type Rect = { x: number; y: number; width: number; height: number };
 
-function focusedField(nodes: Nodes, image: DecodedFrame) {
-  const fields = nodes.filter(isFocusedTextInput);
-  if (fields.length !== 1) return;
-  const field = fields[0]!;
-  const rect = field.rect as Rect | undefined;
-  if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)) return;
-  // Argent can nest an Application under the app root. Native Android snapshots
-  // instead report physical pixels, with a full-width view at the root.
-  const roots = nodes.filter(node => node.parentIndex == null && (node.depth == null || node.depth === 0));
-  const space = screenSpace(roots, image, 1);
-  const root = roots.length === 1 ? roots[0] : undefined;
-  const bounds = root?.rect as Rect | undefined;
-  const android = String(root?.type).startsWith("android.") && String(field.type).endsWith("EditText")
-    && bounds?.x === 0 && bounds.width === image.width && bounds.y >= 0 && bounds.y + bounds.height <= image.height
-    && rect.y >= bounds.y && rect.y + rect.height <= bounds.y + bounds.height;
-  if (!android && (!space || space.transposed)) return;
-  const scale = space ? image.width / space.width : 1;
-  return {
-    type: field.type, identifier: field.identifier, label: field.label, value: field.value,
-    text: field.text, placeholder: field.placeholder, contentDescription: field.contentDescription,
-    left: Math.round(rect.x * scale), right: Math.round((rect.x + rect.width) * scale),
-    top: Math.round(rect.y * scale), bottom: Math.round((rect.y + rect.height) * scale),
-  };
-}
+type Snapshot = { nodes: Nodes; fieldSample?: unknown };
 
 // Only changed pixels need to uncover the same background. At small scales the
 // anti-aliased edge of the caret can share a column with the preceding glyph.
@@ -78,7 +54,7 @@ function insertionBar(off: DecodedFrame, on: DecodedFrame, rect: Rect, distance:
 /** Discount only a lone insertion bar in the same focused field. Never mask the field itself. */
 export function caretOnly(
   measurement: ScreenshotDiffMeasurement,
-  snapshots: () => [Nodes | undefined, Nodes | undefined],
+  snapshots: () => [Snapshot | undefined, Snapshot | undefined],
   frames: () => { baseline: DecodedFrame; current: DecodedFrame; distance: number } | undefined,
 ): boolean {
   const [region] = measurement.regions;
@@ -87,7 +63,7 @@ export function caretOnly(
   if (![x, y, width, height].every(Number.isInteger)) return false;
   if (width <= 0 || height < 5 * width || region.differentPixels < width * height * 0.6) return false;
   const [base, head] = snapshots();
-  if (!base || !head) return false;
+  if (!base || !head || (!base.fieldSample && !head.fieldSample)) return false;
   const pair = frames();
   if (!pair) return false;
   const { baseline, current } = pair;
@@ -95,8 +71,11 @@ export function caretOnly(
   const scale = Math.min(baseline.width, baseline.height) / 400;
   if (width > Math.ceil(3 * scale) || height < 10 * scale || height > 36 * scale
     || x < 1 || x + width >= baseline.width || y < 0 || y + height > baseline.height) return false;
-  const field = focusedField(base, baseline);
-  if (!field || JSON.stringify(field) !== JSON.stringify(focusedField(head, current))) return false;
+  const field = focusedField(base.nodes, baseline);
+  if (!field || JSON.stringify(field) !== JSON.stringify(focusedField(head.nodes, current))) return false;
   if (x < field.left || x + width > field.right || y < field.top - 1 || y + height > field.bottom + 1) return false;
-  return insertionBar(baseline, current, region.rect, pair.distance) || insertionBar(current, baseline, region.rect, pair.distance);
+  // The build showing the bar must also have shown the exact field without it.
+  // A blink on the other build cannot excuse a permanent divider on this one.
+  return (head.fieldSample === fieldDigest(baseline, field) && insertionBar(baseline, current, region.rect, pair.distance))
+    || (base.fieldSample === fieldDigest(current, field) && insertionBar(current, baseline, region.rect, pair.distance));
 }
