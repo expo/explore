@@ -9,6 +9,7 @@ import {
   type ExploreConfig,
   type ResolvedWebViewportTarget,
   type WebBrowser,
+  type WebConfig,
 } from "../../config/explore-config.js";
 import { createExplorationInputs } from "../../config/exploration-inputs.js";
 import type { CaptureBundle, CaptureOutcome } from "../../contracts/capture.js";
@@ -26,6 +27,8 @@ import { mergeSchemeOutcomes, routeIdOfScreen, schemeScreenId, type ColorScheme 
 import { parseControllerOutput } from "../controller-output.js";
 import { assertNoCaptureHealthIssues, captureHealthIssues, partitionCaptureHealthIssues } from "../health.js";
 import { defaultReadinessSeconds } from "../readiness.js";
+import { assertWebGpu, webGpuLaunchArgs } from "./webgpu.js";
+import { installAnimationClock, seekAnimationFrame, waitForWebReady, waitForPageSettled } from "./rendering.js";
 import { prepareWebApp, type PreparedWebApp } from "./build.js";
 import { loadWebIcon, webIconToBundlePng } from "./icon.js";
 import { collectWebSnapshot, runWebSetupActions, serializeWebSnapshot, type WebSnapshotNode } from "./snapshot.js";
@@ -119,9 +122,6 @@ export type WebCaptureResult = {
 };
 
 const NAVIGATION_TIMEOUT_MS = 30_000;
-const NETWORK_IDLE_TIMEOUT_MS = 1_500;
-const FONTS_READY_TIMEOUT_MS = 2_000;
-const POST_PAINT_SETTLE_MS = 100;
 const BETWEEN_SAMPLE_SETTLE_MS = 50;
 const DEFAULT_SAMPLES_PER_SURFACE = 3;
 
@@ -311,31 +311,7 @@ function newWebExploreMap(options: {
   };
 }
 
-async function waitForPageSettled(page: Page): Promise<void> {
-  await page.waitForLoadState("networkidle", { timeout: NETWORK_IDLE_TIMEOUT_MS }).catch(() => undefined);
-  await page.evaluate(async (fontTimeoutMs: number) => {
-    const win = globalThis as unknown as {
-      requestAnimationFrame: (cb: () => void) => number;
-      setTimeout: (cb: () => void, ms: number) => unknown;
-      document: { fonts?: { ready?: Promise<unknown> } };
-    };
-    const fontsReady = win.document.fonts?.ready;
-    if (fontsReady) {
-      await Promise.race([
-        fontsReady.catch(() => undefined),
-        new Promise<void>((resolveWait) => { win.setTimeout(resolveWait, fontTimeoutMs); }),
-      ]);
-    }
-    await new Promise<void>((resolveRaf) => {
-      win.requestAnimationFrame(() => {
-        win.requestAnimationFrame(() => resolveRaf());
-      });
-    });
-  }, FONTS_READY_TIMEOUT_MS).catch(() => undefined);
-  await page.waitForTimeout(POST_PAINT_SETTLE_MS);
-}
-
-async function launchPlaywrightBrowser(browserName: WebBrowser): Promise<Browser> {
+async function launchPlaywrightBrowser(browserName: WebBrowser, webgpu: WebConfig["webgpu"]): Promise<Browser> {
   let playwright: typeof import("playwright-core");
   try {
     playwright = await import("playwright-core");
@@ -358,7 +334,7 @@ async function launchPlaywrightBrowser(browserName: WebBrowser): Promise<Browser
     });
   }
   try {
-    return await browserType.launch({ headless: true });
+    return await browserType.launch({ headless: true, ...(webgpu ? { args: webGpuLaunchArgs(webgpu) } : {}) });
   } catch (error) {
     throw new CiError({
       code: "PLAYWRIGHT_BROWSER_LAUNCH_FAILED",
@@ -407,6 +383,12 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
     });
   }
 
+  const { animationTimeMs, readySelector, webgpu } = options.config.web ?? {};
+  const readinessSeconds = options.config.capture.readinessSeconds ?? defaultReadinessSeconds("web");
+  if (webgpu && viewportTargets.some(target => target.browser !== "chromium")) {
+    throw new CiError({ code: "CONFIG_INVALID", stage: "configuration", message: "web.webgpu requires Chromium.",
+      nextAction: "Use Chromium for every web target or remove web.webgpu." });
+  }
   const schemes = resolveColorSchemesForWeb(options.config, options.colorSchemes);
   const remaining = new Map(viewportTargets.map(target => {
     const reused = options.baselines?.get(target.id)?.bundle.images;
@@ -501,7 +483,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
       if (surfaces.length && !browser) {
         const launchStart = Date.now();
         say(`launching headless Playwright ${browserName}`);
-        browser = await timingRecorder.measure("session-start", () => launchPlaywrightBrowser(browserName));
+        browser = await timingRecorder.measure("session-start", () => launchPlaywrightBrowser(browserName, webgpu));
         browsers.set(browserName, browser);
         timings.browserLaunchMs += Date.now() - launchStart;
       }
@@ -581,7 +563,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
               deviceScaleFactor: target.viewport.deviceScaleFactor ?? 1,
               hasTouch: target.viewport.hasTouch ?? Boolean(target.viewport.isMobile),
               colorScheme: scheme,
-              reducedMotion: "reduce",
+              reducedMotion: animationTimeMs === undefined ? "reduce" : "no-preference",
               locale: "en-US",
               timezoneId: "UTC",
               ...(browserName !== "firefox" ? { isMobile: target.viewport.isMobile ?? false } : {}),
@@ -618,6 +600,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
               }
             }
 
+            if (animationTimeMs !== undefined) await installAnimationClock(page);
             for (const surface of surfaces) {
               options.signal?.throwIfAborted();
               const surfaceStart = Date.now();
@@ -646,7 +629,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                   waitUntil: "load",
                   timeout: NAVIGATION_TIMEOUT_MS,
                 });
-                await waitForPageSettled(page);
+                await waitForPageSettled(page, animationTimeMs !== undefined);
 
                 if (response && response.status() >= 400) {
                   throw new CiError({
@@ -658,6 +641,10 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                     details: { status: response.status(), link },
                   });
                 }
+                assertWebLanding(page, targetUrl);
+                if (webgpu) await assertWebGpu(page, webgpu);
+                if (readySelector && !pageErrors.length) await waitForWebReady(page, readySelector, readinessSeconds);
+                if (animationTimeMs !== undefined && !pageErrors.length) await seekAnimationFrame(page, animationTimeMs);
                 if (pageErrors.length > 0) {
                   throw new CiError({
                     code: "WEB_PAGE_ERROR",
@@ -674,7 +661,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
                   if (sampleIndex > 0) await page.waitForTimeout(BETWEEN_SAMPLE_SETTLE_MS);
                   const shot = await page.screenshot({
                     type: "png",
-                    animations: "disabled",
+                    animations: animationTimeMs === undefined ? "disabled" : "allow",
                     fullPage,
                   });
                   assertWebLanding(page, targetUrl);
@@ -860,7 +847,7 @@ export async function runWebCapture(options: WebCaptureOptions): Promise<WebCapt
           outcomes,
           procedure: {
             reset: "none",
-            readinessSeconds: options.config.capture.readinessSeconds ?? defaultReadinessSeconds("web"),
+            readinessSeconds,
           },
           ...(sessionFailures.length > 0 ? { sessionFailures } : {}),
         };

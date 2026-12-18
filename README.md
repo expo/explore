@@ -98,6 +98,26 @@ To compare the last two commits across all routes, run `node "$EXPLORE" capture 
 Setup writes `.expo-explore/config.yaml`. Explore finds routes in plain HTML (no `package.json` needed), Next.js (App Router or Pages Router), React Router with Vite, Expo Router on web and React Navigation on web. For another single-page app, set `navigation.provider` to `web-spa` and list paths under `web.routes`. Supply test values for dynamic routes under `parameters`. To replace the default sizes, define one to eight named entries under `web.viewports`, each with a `width` and `height`.
 
 <details>
+<summary><strong>Capturing Canvas, Three.js and WebGPU scenes</strong></summary>
+
+Playwright captures the pixels the browser draws, including a 2D canvas or a Three.js scene. Explore can compare those pixels, but it can't identify individual objects inside a canvas from the DOM. For a scene that loads assets or animates, add the options you need to the existing `web` section in `.expo-explore/config.yaml`.
+
+```yaml
+web:
+  readySelector: '[data-scene-ready="true"]'
+  animationTimeMs: 500
+  webgpu: software
+```
+
+- **Wait for the scene.** Set `canvas.dataset.sceneReady = "true"` when assets are ready or the first frame has drawn. Explore waits for a visible match on every captured route. A missing marker fails that route after `capture.readinessSeconds` (8 seconds by default). Use `web.readyPath` separately to check that the server is up.
+- **Compare the same frame.** Set `animationTimeMs` to an integer from 0 to 60,000. Explore advances the page's `requestAnimationFrame` callbacks at 60 Hz to the requested time and sets CSS and Web Animations to that time on both revisions. When using both options, signal readiness by the first frame. Later frames wait for the marker. Timers, video, workers and iframes keep their own clocks.
+- **Choose a WebGPU adapter.** Only set `webgpu` for Chromium. Use `software` for SwiftShader on a standard Ubuntu Actions runner. For `hardware`, set the capture job's `runs-on` to a runner with a compatible GPU and drivers. Linux requires Vulkan. Explore fails the route if the device is unavailable or the adapter type differs. Only capture trusted apps since software mode and Linux hardware mode enable Chromium's experimental WebGPU flag.
+
+All three settings are optional. Omitting them keeps the usual page load checks, reduced motion and browser GPU defaults. Changing any of them invalidates cached baseline frames.
+
+</details>
+
+<details>
 <summary><strong>Web pull requests on GitHub Pages</strong></summary>
 
 With a web-only config, `node "$EXPLORE" setup --workflows` writes `.github/workflows/explore-web-review.yml`. The workflow installs the CLI's exact version from npm. **Wait for a release with web support** and regenerate the workflow with that version before enabling CI.

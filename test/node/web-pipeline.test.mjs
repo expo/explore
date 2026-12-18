@@ -525,6 +525,11 @@ test("web baseline reuses selected frames across targets and recaptures misses",
   git(head, ["commit", "-am", "resize"]);
   await review("changed-viewport", []);
   config.targets.wide.viewport.width = 1440;
+  config.web.animationTimeMs = 0;
+  await writeFile(join(head, configPath), yamlStringify(config));
+  git(head, ["commit", "-am", "pin the initial frame"]);
+  await review("changed-animation-time", []);
+  delete config.web.animationTimeMs;
   config.web.baselineCache = false;
   await writeFile(join(head, configPath), yamlStringify(config));
   git(head, ["commit", "-am", "disable"]);

@@ -64,6 +64,12 @@ export type WebConfig = {
   start?: string;
   staticDir?: string;
   readyPath?: string;
+  /** CSS selector that signals a route has finished rendering. */
+  readySelector?: string;
+  /** Capture animation time in milliseconds. Zero selects the initial frame. */
+  animationTimeMs?: number;
+  /** Require a WebGPU adapter in Chromium. Omit to keep the browser defaults. */
+  webgpu?: "software" | "hardware";
   routes?: string[];
   viewports?: Record<string, WebViewportConfig>;
   fullPage?: boolean;
@@ -367,7 +373,8 @@ function viewportConfig(value: unknown, label: string): WebViewportConfig {
 function webConfig(value: unknown): WebConfig | undefined {
   if (value === undefined) return undefined;
   const input = record(value, "web");
-  exactKeys(input, ["framework", "browser", "build", "start", "staticDir", "readyPath", "routes", "viewports", "fullPage", "baselineCache", "env"], "web");
+  exactKeys(input, ["framework", "browser", "build", "start", "staticDir", "readyPath", "readySelector", "animationTimeMs",
+    "webgpu", "routes", "viewports", "fullPage", "baselineCache", "env"], "web");
   const framework = input.framework === undefined ? undefined : literal(input.framework, WEB_FRAMEWORKS, "web.framework");
   const browser = input.browser === undefined ? undefined : literal(input.browser, WEB_BROWSERS, "web.browser");
   const build = optionalText(input.build, "web.build", 512);
@@ -376,6 +383,9 @@ function webConfig(value: unknown): WebConfig | undefined {
     : (text(input.staticDir, "web.staticDir", 256) === "." ? "." : repoPath(input.staticDir, "web.staticDir"));
   const readyPath = optionalText(input.readyPath, "web.readyPath", 512);
   if (readyPath !== undefined && !readyPath.startsWith("/")) fail("web.readyPath must start with /", "web.readyPath");
+  const readySelector = optionalText(input.readySelector, "web.readySelector", 512);
+  const animationTimeMs = input.animationTimeMs === undefined ? undefined : boundedInteger(input.animationTimeMs, "web.animationTimeMs", 0, 60_000);
+  const webgpu = input.webgpu === undefined ? undefined : literal(input.webgpu, ["software", "hardware"] as const, "web.webgpu");
   let routes: string[] | undefined;
   if (input.routes !== undefined) {
     if (!Array.isArray(input.routes) || input.routes.length > 500) fail("web.routes must be a list of at most 500 routes", "web.routes");
@@ -417,6 +427,9 @@ function webConfig(value: unknown): WebConfig | undefined {
     ...(start !== undefined ? { start } : {}),
     ...(staticDir !== undefined ? { staticDir } : {}),
     ...(readyPath !== undefined ? { readyPath } : {}),
+    ...(readySelector !== undefined ? { readySelector } : {}),
+    ...(animationTimeMs !== undefined ? { animationTimeMs } : {}),
+    ...(webgpu !== undefined ? { webgpu } : {}),
     ...(routes !== undefined ? { routes } : {}),
     ...(viewports !== undefined ? { viewports } : {}),
     ...(input.baselineCache !== undefined ? { baselineCache: input.baselineCache } : {}),
@@ -611,6 +624,11 @@ export type ResolvedWebViewportTarget = {
  */
 export function webViewportTargets(config: ExploreConfig): ResolvedWebViewportTarget[] {
   const browser = config.web?.browser ?? "chromium";
+  // Check the effective browser after platforms.web and named targets have applied their overrides.
+  if (config.web?.webgpu && browser !== "chromium") {
+    fail(`web.webgpu requires Chromium, but ${config.target?.id ?? "web"} uses ${browser}`, "web.webgpu",
+      "Set the web target's browser to chromium or remove web.webgpu.");
+  }
   const viewports = config.web?.viewports ?? DEFAULT_WEB_VIEWPORTS;
   const entries = Object.entries(viewports);
   const explicitTarget = config.target && config.target.id !== "web" ? config.target : undefined;

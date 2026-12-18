@@ -100,11 +100,11 @@ test("CI and capture templates use Node 24 without skipping browser coverage or 
   const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
   const artifactSuites = manifest.scripts["test:viewer:artifacts"].match(/test\/browser\/([a-z-]+)\.browser\.mjs/g).map(file => file.slice("test/browser/".length, -".browser.mjs".length));
   assert.deepEqual(ci.jobs["viewer-artifacts"].strategy.matrix.suite, artifactSuites);
-  // Unit shards provision headless Chromium only in the two suites that launch it.
+  // Unit shards provision headless Chromium only in the suites that launch it.
   const browserSetup = await readFile(new URL("../helpers/web-test-browser.mjs", import.meta.url), "utf8");
   assert.match(browserSetup, /process\.env\.GITHUB_ACTIONS === "true"/);
   assert.match(browserSetup, /"install", "--only-shell", "chromium"/);
-  for (const suite of ["web-capture", "web-pipeline"]) {
+  for (const suite of ["web-capture", "web-pipeline", "web-rendering", "web-gpu"]) {
     const source = await readFile(new URL(`./${suite}.test.mjs`, import.meta.url), "utf8");
     assert.match(source, /^import "\.\.\/helpers\/web-test-browser\.mjs";/m, suite);
   }
