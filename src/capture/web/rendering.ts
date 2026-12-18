@@ -7,7 +7,10 @@ const POST_PAINT_SETTLE_MS = 100;
 
 type AnimationWindow = Window & {
   __exploreFrame?: { paint(): Promise<void>; seek(time: number): Promise<void> };
+  GPUQueue?: { prototype: WebGpuQueue };
 };
+
+type WebGpuQueue = { submit(commands: unknown): void; onSubmittedWorkDone(): Promise<void> };
 
 /** Installed after setup and before navigation. Each new document gets its own frame queue and time origin.
  * Leave real timers, I/O and the compositor running so that assets can load and the page can signal readiness.
@@ -18,46 +21,113 @@ export async function installAnimationClock(page: Page): Promise<void> {
     const nativeFrame = window.requestAnimationFrame.bind(window);
     const paint = () => new Promise<void>(resolve => nativeFrame(() => nativeFrame(() => resolve())));
     const callbacks = new Map<number, FrameRequestCallback>();
+    const initial = new Set<number>();
+    const started = new WeakSet<FrameRequestCallback>();
     let nextId = 0;
     let now = 0;
-    let hasInitialFrame = false;
+    let drawing = false;
     let seeking = false;
     Object.defineProperty(performance, "now", { configurable: true, value: () => now });
     window.requestAnimationFrame = callback => {
       callbacks.set(++nextId, callback);
+      // A newly loaded scene needs its own first draw even if the shell has already painted.
+      if (!seeking && !drawing && !started.has(callback)) initial.add(nextId);
       return nextId;
     };
-    window.cancelAnimationFrame = id => { callbacks.delete(id); };
+    window.cancelAnimationFrame = id => { callbacks.delete(id); initial.delete(id); };
 
-    function step(time: number) {
-      now = time;
+    function draw(ids: Iterable<number>) {
       // Requests from inside a callback run on the next frame. Cancellation still applies within a frame.
-      for (const id of [...callbacks.keys()]) {
-        const callback = callbacks.get(id);
-        if (!callback) continue;
-        callbacks.delete(id);
-        callback.call(window, time);
+      drawing = true;
+      try {
+        for (const id of [...ids]) {
+          const callback = callbacks.get(id);
+          if (!callback) continue;
+          callbacks.delete(id);
+          initial.delete(id);
+          if (!seeking) started.add(callback);
+          callback.call(window, now);
+        }
+      } finally {
+        drawing = false;
       }
     }
 
-    function pinAnimations(time: number) {
+    // Yield a browser task so all microtasks from the frame can enqueue their next callbacks.
+    // A callback's own promise may depend on a future frame and cannot safely be awaited.
+    const channel = new MessageChannel();
+    const nextTask = () => new Promise<void>(resolve => {
+      channel.port1.onmessage = () => resolve();
+      channel.port2.postMessage(null);
+    });
+    // A GPU loop may be waiting on its queue while a different loop already has callbacks.
+    // Synchronize only the queues used by this frame, even if other callbacks are ready.
+    const submitted = new Set<WebGpuQueue>();
+    const queue = (window as AnimationWindow).GPUQueue?.prototype;
+    if (queue) {
+      const submit = queue.submit;
+      queue.submit = function (commands) {
+        submit.call(this, commands);
+        submitted.add(this);
+      };
+    }
+    async function renderFrame(ids: Iterable<number>) {
+      pinAnimations();
+      draw(ids);
+      await nextTask();
+      if (submitted.size) {
+        await finishGpuWork();
+        await nextTask();
+      }
+      // Animations created by a callback start at this frame's time.
+      pinAnimations();
+    }
+    async function finishGpuWork() {
+      const work = [...submitted].map(queue => queue.onSubmittedWorkDone());
+      submitted.clear();
+      let timeout: number | undefined;
+      try {
+        await Promise.race([
+          Promise.all(work),
+          new Promise<never>((_, reject) => {
+            timeout = window.setTimeout(() => reject(new Error("Timed out waiting for WebGPU frame completion.")), 10_000);
+          }),
+        ]);
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+
+    // A zero rate freezes real time without turning a running animation into an authored pause.
+    const clocks = new WeakMap<Animation, { rate: number; last: number }>();
+    function pinAnimations() {
       for (const animation of document.getAnimations()) {
         if (animation.timeline !== document.timeline) continue;
-        animation.pause();
-        animation.currentTime = time;
+        let clock = clocks.get(animation);
+        if (!clock) {
+          clock = { rate: animation.playbackRate, last: now };
+          clocks.set(animation, clock);
+          if (animation.playState === "running" && (animation instanceof CSSAnimation || animation instanceof CSSTransition)) {
+            animation.currentTime = 0;
+          }
+        }
+        if (animation.playbackRate !== 0) {
+          clock.rate = animation.playbackRate;
+          animation.playbackRate = 0;
+        }
+        if (animation.playState === "running" && typeof animation.currentTime === "number" && now !== clock.last) {
+          animation.currentTime += (now - clock.last) * clock.rate;
+        }
+        clock.last = now;
       }
     }
 
     // Catch short CSS and Web Animations before they finish during network/asset loading.
     function hold() {
       if (seeking) return;
-      pinAnimations(0);
+      pinAnimations();
       nativeFrame(hold);
-      // A scene can set its ready marker in its first rendered frame. Draw it exactly once.
-      if (!hasInitialFrame && callbacks.size && document.readyState === "complete") {
-        hasInitialFrame = true;
-        step(0);
-      }
+      if (initial.size && document.readyState === "complete") draw(initial);
     }
     nativeFrame(hold);
 
@@ -65,19 +135,18 @@ export async function installAnimationClock(page: Page): Promise<void> {
       paint,
       async seek(time) {
         seeking = true;
-        if (!hasInitialFrame) step(0);
+        await renderFrame(initial);
         // Advance frame-count based loops as well as elapsed-time animations at a fixed 60 Hz.
         const frames = Math.ceil(time * 60 / 1000);
         for (let i = 1; i <= frames; i++) {
-          await Promise.resolve();
           if (!callbacks.size) break;
-          step(Math.min(time, i * 1000 / 60));
-          if (i % 60 === 0) await paint();
+          now = Math.min(time, i * 1000 / 60);
+          await renderFrame(callbacks.keys());
         }
         now = time;
-        pinAnimations(time);
+        pinAnimations();
         await paint();
-        pinAnimations(time);
+        pinAnimations();
       },
     };
   });

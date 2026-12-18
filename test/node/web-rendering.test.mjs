@@ -100,7 +100,7 @@ test("web.animationTimeMs pins JS, CSS and Web Animations for each route and rev
   }
 });
 
-test("a WebGPU scene can signal readiness from frame zero and draw at the requested time", async t => {
+test("a WebGPU scene can signal readiness from frame zero and await GPU work between frames", async t => {
   const capture = await fixture(t, {
     scene: `<canvas width="160" height="120"></canvas>
     <script type="module">
@@ -109,7 +109,9 @@ test("a WebGPU scene can signal readiness from frame zero and draw at the reques
       const adapter = await navigator.gpu.requestAdapter();
       const device = await adapter.requestDevice();
       gpu.configure({ device, format: navigator.gpu.getPreferredCanvasFormat() });
-      function draw(t) {
+      // A separate loop stays queued while the scene waits for the GPU.
+      requestAnimationFrame(function shell() { requestAnimationFrame(shell); });
+      async function draw(t) {
         const commands = device.createCommandEncoder();
         const pass = commands.beginRenderPass({ colorAttachments: [{
           view: gpu.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store",
@@ -117,6 +119,7 @@ test("a WebGPU scene can signal readiness from frame zero and draw at the reques
         }] });
         pass.end();
         device.queue.submit([commands.finish()]);
+        await device.queue.onSubmittedWorkDone();
         if (t === 0) canvas.dataset.ready = "true";
         requestAnimationFrame(draw);
       }
@@ -125,6 +128,73 @@ test("a WebGPU scene can signal readiness from frame zero and draw at the reques
   });
   const target = await capture({ webgpu: "software", readySelector: 'canvas[data-ready="true"]', animationTimeMs: 333 });
   assert.equal((await pixels(target, "scene"))(80, 60), "0000ff");
+});
+
+test("fixed time follows a canvas loop that queues its next frame after multiple microtasks", async t => {
+  const capture = await fixture(t, {
+    scene: `<canvas></canvas><script>
+      const ctx = document.querySelector("canvas").getContext("2d");
+      async function draw(time) {
+        ctx.fillStyle = time === 500 ? "lime" : "red";
+        ctx.fillRect(0, 0, 100, 100);
+        await Promise.resolve();
+        await Promise.resolve();
+        requestAnimationFrame(draw);
+      }
+      requestAnimationFrame(draw);
+    </script>`,
+  });
+  const target = await capture({ animationTimeMs: 500 });
+  assert.equal((await pixels(target, "scene"))(50, 50), "00ff00");
+});
+
+test("fixed time preserves paused CSS and the playback rate and held position of Web Animations", async t => {
+  const capture = await fixture(t, {
+    bars: `<style>
+      div { width:24px; height:24px; background:lime }
+      @keyframes slide { from { transform:translateX(0) } to { transform:translateX(200px) } }
+      #css { animation: slide 1s linear infinite paused }
+    </style>
+    <div id="css"></div><div id="slow"></div><div id="held"></div><div id="late"></div>
+    <script>
+      const slide = [{ transform:"translateX(0)" }, { transform:"translateX(200px)" }];
+      document.querySelector("#slow").animate(slide, 1000).playbackRate = 0.5;
+      const held = document.querySelector("#held").animate(slide, 1000);
+      held.pause();
+      held.currentTime = 750;
+      requestAnimationFrame(function start(time) {
+        if (time < 250) return requestAnimationFrame(start);
+        document.querySelector("#late").animate(slide, 1000);
+      });
+    </script>`,
+  });
+  const target = await capture({ animationTimeMs: 500 });
+  const pixel = await pixels(target, "bars");
+  assert.equal(pixel(12, 12), "00ff00", "CSS stays paused at the start");
+  assert.equal(pixel(62, 36), "00ff00", "half-speed animation advances by 250 ms");
+  assert.equal(pixel(162, 60), "00ff00", "paused animation stays at 750 ms");
+  assert.equal(pixel(62, 84), "00ff00", "animation started at 250 ms advances for 250 ms");
+});
+
+test("an unrelated first frame cannot consume a delayed scene's frame zero", async t => {
+  const scene = signalBefore => `<canvas></canvas><script>
+    const canvas = document.querySelector("canvas");
+    const ctx = canvas.getContext("2d");
+    // A shell paints first. The scene initializes in a later task, after this frame ends.
+    requestAnimationFrame(() => setTimeout(() => {
+      if (${signalBefore}) canvas.dataset.ready = "true";
+      requestAnimationFrame(time => {
+        ctx.fillStyle = time === 0 ? "lime" : "red";
+        ctx.fillRect(0, 0, 100, 100);
+        if (!${signalBefore}) canvas.dataset.ready = "true";
+      });
+    }, 0));
+  </script>`;
+  const capture = await fixture(t, { before: scene(true), during: scene(false) });
+  const target = await capture({ animationTimeMs: 0, readySelector: "canvas[data-ready]" });
+  for (const id of ["before", "during"]) {
+    assert.equal((await pixels(target, id))(50, 50), "00ff00", id);
+  }
 });
 
 test("invalid CSS produces a selector diagnostic without publishing a loading image", async t => {
