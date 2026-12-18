@@ -3,7 +3,7 @@ import { appearancePairs, bundleColorSchemes, failedPassOutcome, type ColorSchem
 import { launchSurfaceId, systemRegions as defaultSystemRegions, type SystemRegion } from "../contracts/capture.js";
 import { readFileSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, resolve, sep } from "node:path";
 import type { CaptureBundle, PublicSurfaceReview, PublicVisualVerdict } from "../contracts/capture.js";
 import { serializeCiError, toCiError } from "../shared/ci-errors.js";
 import {
@@ -29,6 +29,7 @@ import { AGENT_DEVICE_VERSION } from "../shared/agent-device-version.js";
 import { STATUS_BAR_BAND_PERCENT, decodePng, differentPixelsInRect, maxColorDistance, type DecodedFrame } from "../shared/png-evidence.js";
 import type { RegionMove, RegionShift } from "./region-shift.js";
 import { measureRegionMovesInWorker } from "./region-shift-worker.js";
+import { caretOnly } from "./text-caret.js";
 import { availableParallelism } from "node:os";
 
 export const DEFAULT_VISUAL_THRESHOLD = 0.1;
@@ -226,7 +227,7 @@ export function ignoreStatusBar(measurement: ScreenshotDiffMeasurement, bandPerc
   return { measurement: bands.measurement, ignored: bands.ignoredTop };
 }
 
-/** Both frames a measurement compared, decoded on demand: only a region that crosses a band's edge needs them. */
+/** Both frames a measurement compared, decoded on demand for system band edges and potential carets. */
 export type SystemBandFrames = { baseline: DecodedFrame; current: DecodedFrame; distance: number };
 export type SystemBandFrameLoader = () => SystemBandFrames | undefined;
 
@@ -342,28 +343,41 @@ function visualReasonText(visual: PublicVisualVerdict): string {
   }
 }
 
+function readSnapshot(directory: string, map: ExploreMap, observationId: string) {
+  const observation = map.observations.find((entry) => entry.id === observationId);
+  const artifact = map.artifacts.find((entry) => entry.id === observation?.accessibilityArtifactId && entry.kind === "accessibility");
+  if (!artifact || isAbsolute(artifact.path)) return undefined;
+  const path = resolve(directory, artifact.path);
+  if (!path.startsWith(resolve(directory) + sep)) return undefined;
+  try {
+    if (statSync(path).size > 32 * 1024 * 1024) return undefined;
+    const value = JSON.parse(readFileSync(path, "utf8")) as { exploreFieldSampleSha256?: unknown; data?: { snapshotQuality?: { backend?: unknown }; nodes?: unknown } };
+    const nodes = Array.isArray(value.data?.nodes) ? value.data.nodes as Record<string, unknown>[] : undefined;
+    if (!nodes || !nodes.every(node => node && typeof node === "object")) return undefined;
+    return { nodes, fieldSample: value.exploreFieldSampleSha256, backend: value.data?.snapshotQuality?.backend };
+  } catch {
+    return undefined;
+  }
+}
+
+function screenSnapshot(side: PublicEvidenceSide, id: string) {
+  const map = side.map;
+  const ids = map?.screens.find(screen => screen.id === id)?.observationIds;
+  if (!map || ids?.length !== 1) return undefined;
+  return readSnapshot(side.directory, map, ids[0]!);
+}
+
 /**
  * The backend that served a capture's accessibility snapshot, read from its saved controller
  * response: agent-device reports `snapshotQuality.backend` for XCTest-family snapshots, and host
  * AX bridge nodes carry `pid` and `subrole`. Undefined when the response is unavailable.
  */
 export function snapshotBackend(directory: string, map: ExploreMap, observationId: string): string | undefined {
-  const observation = map.observations.find((entry) => entry.id === observationId);
-  const artifact = map.artifacts.find((entry) => entry.id === observation?.accessibilityArtifactId && entry.kind === "accessibility");
-  if (!artifact || isAbsolute(artifact.path)) return undefined;
-  const path = resolve(directory, artifact.path);
-  if (!path.startsWith(resolve(directory))) return undefined;
-  try {
-    if (statSync(path).size > 32 * 1024 * 1024) return undefined;
-    const value = JSON.parse(readFileSync(path, "utf8")) as { data?: { snapshotQuality?: { backend?: unknown }; nodes?: unknown } };
-    const nodes = Array.isArray(value.data?.nodes) ? value.data.nodes as Record<string, unknown>[] : undefined;
-    if (!nodes) return undefined;
-    if (nodes.some((node) => node !== null && typeof node === "object" && ("pid" in node || "subrole" in node))) return "ax-bridge";
-    const backend = value.data?.snapshotQuality?.backend;
-    return typeof backend === "string" && /^[a-z-]{1,32}$/.test(backend) ? backend : undefined;
-  } catch {
-    return undefined;
-  }
+  const snapshot = readSnapshot(directory, map, observationId);
+  if (!snapshot) return undefined;
+  if (snapshot.nodes.some(node => "pid" in node || "subrole" in node)) return "ax-bridge";
+  const backend = snapshot.backend;
+  return typeof backend === "string" && /^[a-z-]{1,32}$/.test(backend) ? backend : undefined;
 }
 
 /** The review contract caps a description at 160 characters; a long route (an encoded share link) is clipped, never the verdict. */
@@ -417,9 +431,10 @@ function impactFor(surface: PlanSurface, presence: ComparatorSurfaceImpact["pres
 }
 
 /** The screenshot pairs `assessPublicEvidence` compares: both sides captured and landed, in the loop's order. */
+type ScreenshotPair = { id: string; baseId: string; basePath: string; headPath: string };
 function comparablePairs(options: { plan: SourceCapturePlan; base: PublicEvidenceSide; head: PublicEvidenceSide }, colorSchemes: readonly ColorScheme[],
-  baseColorSchemes: readonly ColorScheme[]): Array<{ id: string; basePath: string; headPath: string }> {
-  const pairs: Array<{ id: string; basePath: string; headPath: string }> = [];
+  baseColorSchemes: readonly ColorScheme[]): ScreenshotPair[] {
+  const pairs: ScreenshotPair[] = [];
   for (const surface of options.plan.surfaces) {
     if (surface.baseSurface?.kind !== "screen" || surface.headSurface?.kind !== "screen" || (!surface.baseCapture && !surface.headCapture)) continue;
     for (const { id, baseId } of appearancePairs(surface.id, colorSchemes, baseColorSchemes)) {
@@ -427,7 +442,7 @@ function comparablePairs(options: { plan: SourceCapturePlan; base: PublicEvidenc
       const basePath = localImagePath(options.base, baseId);
       const headPath = localImagePath(options.head, id);
       if (!basePath || !headPath || captureDiagnostic(surface, "base", options.base, baseId) || captureDiagnostic(surface, "head", options.head, id)) continue;
-      pairs.push({ id, basePath, headPath });
+      pairs.push({ id, baseId, basePath, headPath });
     }
   }
   return pairs;
@@ -565,9 +580,13 @@ export async function assessPublicEvidence(options: {
   ));
   type ComparedPair = { visual: PublicVisualVerdict; assessment: VisualEvidenceAssessment };
   /** One pair's measurement, verdict and region moves: the work that runs ahead of the surface loop. */
-  const comparePair = async (basePath: string, headPath: string): Promise<ComparedPair> => {
+  const comparePair = async ({ basePath, headPath, baseId, id }: ScreenshotPair): Promise<ComparedPair> => {
     const raw = await measure(basePath, headPath);
-    const { measurement, ignoredStatusBar: ignoredTop, ignoredHomeIndicator: ignoredBottom } = ignoreSystemRegions(raw, system, systemBandFrameLoader(raw, threshold));
+    const frames = systemBandFrameLoader(raw, threshold);
+    const { measurement: app, ignoredStatusBar: ignoredTop, ignoredHomeIndicator: ignoredBottom } = ignoreSystemRegions(raw, system, frames);
+    const measurement = caretOnly(app, () => [screenSnapshot(options.base, baseId), screenSnapshot(options.head, id)], frames)
+      ? { ...app, match: true, differentPixels: 0, mismatchPercentage: 0, regions: [] }
+      : app;
     const assessment = assessVisualMeasurements({
       baselineSamples: 1,
       currentSamples: 1,
@@ -588,8 +607,8 @@ export async function assessPublicEvidence(options: {
     return { visual, assessment };
   };
   /** A pair compared if the budget has not expired when its turn to start comes; undefined when it has. */
-  const compareInBudget = async (basePath: string, headPath: string): Promise<ComparedPair | undefined> => (
-    now() > deadline ? undefined : await comparePair(basePath, headPath)
+  const compareInBudget = async (pair: ScreenshotPair): Promise<ComparedPair | undefined> => (
+    now() > deadline ? undefined : await comparePair(pair)
   );
   const visualCounts = { compared: 0, modified: 0, unchanged: 0, needsReview: 0, failed: 0, errors: [] as string[] };
   const accessibilityCounts = { compared: 0, described: 0, failed: 0, skipped: 0, errors: [] as string[] };
@@ -615,10 +634,10 @@ export async function assessPublicEvidence(options: {
   if (visualAvailable) {
     const limit = options.concurrency !== undefined ? concurrencyLimit(Math.max(1, Math.floor(options.concurrency)))
       : processLimit ??= concurrencyLimit(availableParallelism());
-    for (const { id, basePath, headPath } of comparablePairs(options, colorSchemes, baseColorSchemes)) {
-      const started = limit(() => compareInBudget(basePath, headPath));
+    for (const pair of comparablePairs(options, colorSchemes, baseColorSchemes)) {
+      const started = limit(() => compareInBudget(pair));
       started.catch(() => undefined);
-      ahead.set(id, started);
+      ahead.set(pair.id, started);
     }
   }
   for (const surface of options.plan.surfaces) {
@@ -688,7 +707,7 @@ export async function assessPublicEvidence(options: {
 
       let compared: ComparedPair | undefined;
       try {
-        compared = await (ahead.get(id) ?? compareInBudget(basePath, headPath));
+        compared = await (ahead.get(id) ?? compareInBudget({ basePath, headPath, baseId, id }));
       } catch (error) {
         visualCounts.failed += 1;
         const diagnostic = comparisonError(id, error, { code: "VISUAL_COMPARISON_FAILED", stage: "compare",

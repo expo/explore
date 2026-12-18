@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { PNG as PngImage } from "pngjs";
 
+import { fieldDigest, focusedField } from "../../dist/capture/screen-space.js";
+import { snapshotFromTree } from "../../dist/capture/argent-driver.js";
 import { assessPublicEvidence, decideReview, presenceDescription, ignoreStatusBar, ignoreSystemBands, ignoreSystemRegions, readExportedMap } from "../../dist/review/evidence-assessment.js";
 import { STATUS_BAR_BAND_PERCENT } from "../../dist/shared/png-evidence.js";
 import { homeIndicatorBandPercent, statusBarBandPercent, systemRegions } from "../../dist/contracts/capture.js";
@@ -700,4 +702,129 @@ test("a failed appearance pass is summarized once per side, with the frames it l
   delete head.bundle.sessionFailures;
   const complete = await assessPublicEvidence({ plan: plan(), base, head, profile: "explore:bundle", agentDeviceCommand: "/nonexistent/agent-device", measure: measurer({}) });
   assert.equal(complete.summary.sessionFailures, undefined);
+});
+
+test("a blinking caret in the same focused input does not put a page in Changed", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "explore-caret-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const base = await side(root, "base", manifests.base);
+  const head = await side(root, "head", manifests.head);
+  const selected = plan();
+  selected.surfaces = selected.surfaces.filter(surface => surface.id === "pixels");
+  const field = { type: "TextField", identifier: "name", focused: true, value: "Ada", rect: { x: 23, y: 200, width: 355, height: 50 } };
+  const snapshot = async (side, input, sample, id = "pixels") => {
+    const path = join(side.directory, "artifacts/accessibility");
+    await mkdir(path, { recursive: true });
+    const app = { type: "Application", rect: { x: 0, y: 0, width: 402, height: 874 } };
+    const nodes = Array.isArray(input) ? input : [app, input];
+    const bounds = sample && focusedField(nodes, sample);
+    const exploreFieldSampleSha256 = bounds && fieldDigest(sample, bounds);
+    await writeFile(join(path, id + ".json"), JSON.stringify({ data: { nodes }, exploreFieldSampleSha256 }));
+  };
+  const frame = async (side, caret, { barX = 63, extra, stripe, dark, scale = 1, id = "pixels", color = 0x007affff } = {}) => {
+    const width = 402 * scale;
+    const png = new PngImage({ width, height: 874 * scale });
+    png.data.fill(dark ? Buffer.from([24, 24, 24, 255]) : 255);
+    for (let y = 214 * scale; y < 236 * scale; y++) {
+      if (caret) {
+        for (let x = barX * scale; x < (barX + 2) * scale; x++) png.data.writeUInt32BE(color, (y * width + x) * 4);
+      }
+      if (stripe) {
+        const ink = stripe === "red" ? 0xff0000ff : y % 2 ? 0x007affff : 0x0050ffff;
+        png.data.writeUInt32BE(ink, (y * width + 65) * 4);
+      }
+      if (extra) png.data.writeUInt32BE(0x000000ff, (y * width + 120) * 4);
+    }
+    await writeFile(join(side.directory, id + ".png"), PngImage.sync.write(png));
+    return png;
+  };
+  const compare = () => assessPublicEvidence({ plan: selected, base, head, profile: "explore:bundle",
+    agentDeviceCommand: join(import.meta.dirname, "../../node_modules/.bin/agent-device") });
+  const blank = await frame(base, false);
+  const divider = await frame(head, true, { barX: 340 });
+  await snapshot(base, field);
+  await snapshot(head, field);
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified", "legacy captures have no second sample");
+  await snapshot(head, field, divider);
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified", "the trailing divider stays visible");
+  await snapshot(base, field, divider);
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified", "a blink only on the blank side cannot excuse a divider");
+  await snapshot(base, field);
+  await frame(head, true);
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified", "a different second frame is insufficient");
+  await snapshot(head, field, blank);
+  const result = await compare();
+  assert.equal(result.surfaces.pixels.review.status, "unchanged", JSON.stringify(result.surfaces.pixels));
+  assert.equal(result.summary.visual.unchanged, 1);
+  assert.equal(result.summary.review.modified, 0);
+  await frame(base, true);
+  await frame(head, false);
+  await snapshot(base, field, blank);
+  await snapshot(head, field);
+  assert.equal((await compare()).surfaces.pixels.visual.verdict, "unchanged");
+  await frame(head, true, { color: 0xff0000ff });
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified", "a recolored line");
+  await frame(head, false);
+  await frame(base, true, { extra: true });
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified");
+  for (const stripe of ["striped", "red"]) {
+    await frame(base, true, { stripe });
+    assert.equal((await compare()).surfaces.pixels.review.status, "modified", "an adjacent " + stripe + " line");
+  }
+  await frame(base, true);
+  for (const changes of [{ focused: false }, { value: "Eve" }, { rect: { ...field.rect, y: 270 } }]) {
+    await snapshot(head, { ...field, ...changes });
+    assert.equal((await compare()).surfaces.pixels.review.status, "modified");
+  }
+  await rm(join(head.directory, "artifacts/accessibility/pixels.json"));
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified");
+
+  const outside = { ...field, rect: { ...field.rect, y: 270 } };
+  await snapshot(base, outside, blank);
+  await snapshot(head, outside);
+  assert.equal((await compare()).surfaces.pixels.review.status, "modified", "a line outside the input");
+
+  // The saved iOS rename sheet has a nested Application and a caret touching the final letter.
+  const fixture = name => readFile(new URL("../fixtures/argent-0.29/" + name, import.meta.url));
+  const tree = JSON.parse(await fixture("fixture-ios-ui-tree-rename.json"));
+  const { nodes } = snapshotFromTree(tree, "ios", 1);
+  await snapshot(base, nodes);
+  const original = await fixture("screenshot-ios26-keyboard.png");
+  await writeFile(join(head.directory, "pixels.png"), original);
+  const off = PngImage.sync.read(original);
+  // Reconstruct the blink's off phase using adjacent field background, preserving the letter.
+  for (let y = 481; y < 508; y++) {
+    const background = off.data.readUInt32BE((y * off.width + 99) * 4);
+    const left = y >= 491 && y <= 500 ? 91 : 90;
+    for (let x = left; x <= 95; x++) off.data.writeUInt32BE(background, (y * off.width + x) * 4);
+  }
+  await writeFile(join(base.directory, "pixels.png"), PngImage.sync.write(off));
+  // Replay the reconstructed off phase as the follow-up on the same build.
+  await snapshot(head, nodes, off);
+  assert.equal((await compare()).surfaces.pixels.review.status, "unchanged", "iOS rename sheet");
+
+  // A dark-only base uses the unsuffixed id. The head's primary (light) snapshot is unrelated.
+  base.bundle.runtimeProfile = { colorScheme: "dark" };
+  base.execution = { ...base.execution, colorScheme: "dark" };
+  base.map.run.environment.colorScheme = "dark";
+  head.bundle.runtimeProfile = { colorScheme: "light", colorSchemes: "light,dark" };
+  head.execution = { ...head.execution, colorSchemes: ["light", "dark"] };
+  await addDarkAppearance(head, manifests.head);
+  const dark = "pixels@dark";
+  const [observationId] = head.map.screens.find(screen => screen.id === dark).observationIds;
+  const artifactId = head.map.observations.find(observation => observation.id === observationId).accessibilityArtifactId;
+  head.map.artifacts.find(artifact => artifact.id === artifactId).path = "artifacts/accessibility/pixels@dark.json";
+  // agent-device's Android hierarchy uses physical pixels and a native root.
+  const input = [
+    { type: "android.widget.FrameLayout", depth: 0, rect: { x: 0, y: 0, width: 804, height: 1748 } },
+    { ...field, type: "android.widget.EditText", depth: 1, rect: { x: 46, y: 400, width: 710, height: 100 } },
+  ];
+  await snapshot(base, input);
+  const darkOff = await frame(base, false, { scale: 2, dark: true });
+  await snapshot(head, input, darkOff, dark);
+  await frame(head, true, { scale: 2, dark: true, id: dark });
+  assert.equal((await compare()).surfaces[dark].visual.verdict, "unchanged");
+  input[0].rect.width = 720;
+  await snapshot(head, input, darkOff, dark);
+  assert.equal((await compare()).surfaces[dark].visual.verdict, "modified", "unverified Android coordinates");
 });

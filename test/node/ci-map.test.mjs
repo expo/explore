@@ -1605,6 +1605,99 @@ test('a keyboard already up when the screen is read is captured once a later rea
   assert.deepEqual((await keyboardLog(f)).map(line => [line.outcome, line.reads]), [['shown', 1]]);
 });
 
+// A 402x874 screen whose every pixel differs by position, so a crop off by one row or column hashes differently.
+const fieldScreen = seed => {
+  const image = new PNG({ width: 402, height: 874 });
+  for (let i = 0; i < image.data.length; i += 4) {
+    const pixel = i / 4, x = pixel % 402, y = Math.floor(pixel / 402);
+    image.data[i] = (x * 7 + y * 13 + seed) & 255; image.data[i + 1] = (x * 3 + seed) & 255; image.data[i + 2] = (y * 5 + seed) & 255; image.data[i + 3] = 255;
+  }
+  return PNG.sync.write(image);
+};
+// The SHA-256 of the focused field's RGBA rows, one pixel of margin above and below, clipped to the image.
+const fieldSampleSha256 = (bytes, rect = { x: 23, y: 386, width: 355, height: 50 }) => {
+  const image = PNG.sync.read(bytes); const hash = createHash('sha256');
+  const left = Math.max(0, rect.x), right = Math.min(image.width, rect.x + rect.width);
+  for (let y = Math.max(0, rect.y - 1); y < Math.min(image.height, rect.y + rect.height + 1); y += 1) {
+    hash.update(image.data.subarray((y * image.width + left) * 4, (y * image.width + right) * 4));
+  }
+  return hash.digest('hex');
+};
+const firstScreen = fieldScreen(0), secondScreen = fieldScreen(101);
+// The soft keyboard's 402x874 Application node is the focused screen's logical bounds, so focused fixtures add no second one.
+// Every screenshot is the 402x874 first image, except the optional field sample, which is the second (or fails, with failSample).
+const fieldSampleRunner = (f, { failSample = false } = {}) => request => {
+  const path = request.args[1];
+  if (request.command === 'fake-controller' && request.args[0] === 'screenshot' && !path?.endsWith('/pose.png')) {
+    clockMs += 600; f.requests.push(request);
+    if (path.endsWith('/field-sample.png')) {
+      if (failSample) throw new Error('temporary screenshot transport error');
+      writeFileSync(path, secondScreen);
+    } else writeFileSync(path, firstScreen);
+    return ok({ path });
+  }
+  return f.options.runner(request);
+};
+const exportedFieldEvidence = async f => {
+  const map = await readExportedMap(f.options.outputDirectory);
+  const screenshots = map.artifacts.filter(artifact => artifact.kind === 'screenshot');
+  const [observation] = map.observations.filter(row => row.accessibilityArtifactId);
+  const artifact = map.artifacts.find(row => row.id === observation.accessibilityArtifactId);
+  const accessibility = JSON.parse(await readFile(join(f.options.outputDirectory, artifact.path), 'utf8'));
+  const published = readdirSync(f.options.outputDirectory, { recursive: true }).map(String);
+  return { screenshots, accessibility, published };
+};
+const sampleShots = f => f.requests.filter(request => request.command === 'fake-controller' && request.args[0] === 'screenshot')
+  .map(request => request.args[1].split('/').at(-1));
+
+test('a focused field is sampled by a second screenshot after the first, and only the first is published', async t => {
+  const f = await fixture(t, { routes: [route('rename')], focusedField: { path: '/rename', keyboardFrom: 2 } });
+  const result = await runCiMap({ ...f.options, runner: fieldSampleRunner(f) });
+  assert.equal(result.outcomes[f.ids.rename].status, 'captured');
+  assert.deepEqual(sampleShots(f), ['screen.png', 'field-sample.png'], 'the field sample follows the published screenshot');
+  const calls = f.requests.filter(request => request.command === 'fake-controller').map(request => request.args[0]);
+  assert.equal(calls.lastIndexOf('snapshot') > calls.lastIndexOf('screenshot'), true, 'the final snapshot follows the field sample');
+  const { screenshots, accessibility, published } = await exportedFieldEvidence(f);
+  assert.equal(screenshots.length, 1);
+  assert.deepEqual(await readFile(join(f.options.outputDirectory, screenshots[0].path)), firstScreen);
+  assert.equal(accessibility.exploreFieldSampleSha256, fieldSampleSha256(secondScreen));
+  assert.notEqual(accessibility.exploreFieldSampleSha256, fieldSampleSha256(firstScreen));
+  assert.equal(published.some(file => file.endsWith('field-sample.png')), false);
+});
+
+test('a screen without a focused field, or whose field sample fails, publishes no field sample evidence', async t => {
+  for (const [settings, failSample] of [[{ routes: [route('home')], logicalBounds: { x: 0, y: 0, width: 402, height: 874 } }, false], [{ routes: [route('rename')], focusedField: { path: '/rename', keyboardFrom: 2 } }, true]]) {
+    const f = await fixture(t, settings);
+    const result = await runCiMap({ ...f.options, runner: fieldSampleRunner(f, { failSample }) });
+    assert.equal(Object.values(result.outcomes)[0].status, 'captured', 'the optional sample never fails the capture');
+    assert.deepEqual(sampleShots(f), failSample ? ['screen.png', 'field-sample.png'] : ['screen.png'], 'the sample is taken only for a focused field');
+    const { screenshots, accessibility, published } = await exportedFieldEvidence(f);
+    assert.equal(screenshots.length, 1);
+    assert.equal(Object.hasOwn(accessibility, 'exploreFieldSampleSha256'), false);
+    assert.equal(published.some(file => file.endsWith('field-sample.png')), false);
+  }
+});
+
+test('an agent capture of a focused field records the second screenshot\'s field sample and publishes only the first', async t => {
+  // An agent may not capture with the keyboard up, so this field keeps the focus without it and the fixture gives the bounds.
+  const f = await fixture(t, { routes: [route('rename')], stableLabels: true, focusedField: { path: '/rename' }, logicalBounds: { x: 0, y: 0, width: 402, height: 874 } });
+  const agent = agentFixture([
+    { action: 'capture', targetId: f.ids.rename, description: 'Rename sheet with its focused field.', requiredLabels: ['screen-title'] },
+    { action: 'done' },
+  ]);
+  const result = await runCiMap({ ...f.options, agent, setup: [{ action: 'open', url: 'sample://rename' }], runner: fieldSampleRunner(f) });
+  assert.equal(result.runStatus, 'complete');
+  // Each observed frame is sampled once, right after its own screenshot.
+  const shots = sampleShots(f);
+  assert.ok(shots.length > 0);
+  assert.deepEqual(shots, shots.filter(name => name === 'screen.png').flatMap(() => ['screen.png', 'field-sample.png']));
+  const { screenshots, accessibility, published } = await exportedFieldEvidence(f);
+  assert.equal(screenshots.length, 1);
+  assert.deepEqual(await readFile(join(f.options.outputDirectory, screenshots[0].path)), firstScreen);
+  assert.equal(accessibility.exploreFieldSampleSha256, fieldSampleSha256(secondScreen));
+  assert.equal(published.some(file => file.endsWith('field-sample.png')), false);
+});
+
 test('an application Open button is never an implicit confirmation action', async t => {
   const f = await fixture(t, { routes: [route('home')], appOpenButton: true });
   const result = await runCiMap(f.options);

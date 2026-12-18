@@ -88,9 +88,13 @@ export function keyboardBounds(nodes: readonly SnapshotNode[]): Rect | undefined
  * A text input that has the keyboard focus: agent-device reports `focused` from XCTest's keyboard focus and Android's
  * focused flag; the Argent bridge passes on Argent's own.
  */
+export function isFocusedTextInput(node: SnapshotNode): boolean {
+  return node.focused === true && node.visible !== false
+    && (EDITABLE_TYPES.has(text(node.type).toLowerCase()) || /EditText$/.test(text(node.type)) || node.editable === true);
+}
+
 export function focusedTextInput(nodes: readonly SnapshotNode[]): boolean {
-  return nodes.some(node => node.focused === true && node.visible !== false
-    && (EDITABLE_TYPES.has(text(node.type).toLowerCase()) || /EditText$/.test(text(node.type)) || node.editable === true));
+  return nodes.some(isFocusedTextInput);
 }
 
 /** A snapshot as the wait reads it: Argent also says whether a keyboard shows, which its Android tree cannot. */
