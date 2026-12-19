@@ -92,8 +92,8 @@ export type RawCaptureSample = {
 };
 
 export type RawSimulatorEnvironment = {
-  provider: "eas-simulator" | "local-simulator";
-  controller: "agent-device" | "argent";
+  provider: "eas-simulator" | "local-simulator" | "playwright-browser";
+  controller: "agent-device" | "argent" | "playwright";
   platform: Platform;
   deviceModel: string;
   osVersion: string;
@@ -246,8 +246,8 @@ export type RuntimeEnvironmentEvidence = {
   id: "environment";
   profile: EvidenceField<"capture-context", string>;
   fixturePersona?: EvidenceField<"capture-context", string>;
-  provider: EvidenceField<"eas-agent-device", "eas-simulator" | "local-simulator">;
-  controller: EvidenceField<"eas-agent-device", "agent-device" | "argent">;
+  provider: EvidenceField<"eas-agent-device", "eas-simulator" | "local-simulator" | "playwright-browser">;
+  controller: EvidenceField<"eas-agent-device", "agent-device" | "argent" | "playwright">;
   controllerPackageVersion?: EvidenceField<"capture-context", string>;
   easCliVersion?: EvidenceField<"capture-context", string>;
   platform: EvidenceField<"eas-agent-device", Platform>;
@@ -339,7 +339,7 @@ const ACTION_OUTCOMES = [
 ] satisfies ActionOutcome[];
 
 const SURFACE_SCOPES = ["app", "system", "external"] satisfies SurfaceScope[];
-const PLATFORMS = ["ios", "android"] satisfies Platform[];
+const PLATFORMS = ["ios", "android", "web"] satisfies Platform[];
 const SIDES = ["base", "head"] satisfies EvidenceSide[];
 const RUNTIME_DIAGNOSTIC_CODES = [
   "capture.sample-plan",
@@ -784,8 +784,8 @@ function parseEnvironment(value: unknown): RawSimulatorEnvironment {
     "Runtime environment",
   );
   return {
-    provider: literal(environment.provider, ["eas-simulator", "local-simulator"], "Runtime provider"),
-    controller: literal(environment.controller, ["agent-device", "argent"], "Runtime controller"),
+    provider: literal(environment.provider, ["eas-simulator", "local-simulator", "playwright-browser"], "Runtime provider"),
+    controller: literal(environment.controller, ["agent-device", "argent", "playwright"], "Runtime controller"),
     platform: literal(environment.platform, PLATFORMS, "Runtime platform"),
     deviceModel: safeString(environment.deviceModel, "Device model", 256),
     osVersion: safeString(environment.osVersion, "OS version", 256),

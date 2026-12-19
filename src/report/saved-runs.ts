@@ -46,7 +46,7 @@ export type SavedRun = {
 /** One report of a run. Without a target, it is the target named for its platform, as runs saved before targets were. */
 export type SavedReport = { platform: ExplorePlatform; target?: RunTarget; zip: Uint8Array; changes?: number; device?: string };
 
-const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android" };
+const PLATFORM_LABELS: Record<ExplorePlatform, string> = { ios: "iOS", android: "Android", web: "Web" };
 
 /** A report's target: its own, else the one named for its platform. */
 export function reportTarget(report: Pick<SavedReport, "platform" | "target">): RunTarget {

@@ -142,11 +142,13 @@ export function useCompareController(options: CompareControllerOptions) {
   const [factsOpen, setFactsOpen] = useState(false);
   // The frame takes the recorded screenshot's shape at once, then the loaded image's (they agree
   // unless the report's record is off), so a landscape pair stacks before its pixels arrive. A
-  // screen with no recorded size keeps the last screen's shape until its own image loads. After
+  // screen with no recorded size keeps the last screen's shape until its own image loads. Web pairs
+  // retain their shared recorded canvas even after the shorter image loads. Otherwise After
   // decides, as it does for the recorded shape: Before's image counts only on a screen without one,
   // so a pair whose shape changed does not take whichever side loaded last.
   const [loadedAspect, setLoadedAspect] = useState<{ screenId: string; aspect: number }>();
-  const aspect = (loadedAspect?.screenId === options.screenId ? loadedAspect.aspect : undefined)
+  const webPairAspect = options.diff.map.run.platform === "web" && comparable ? screenDiff?.screenshotAspect : undefined;
+  const aspect = webPairAspect ?? (loadedAspect?.screenId === options.screenId ? loadedAspect.aspect : undefined)
     ?? screenDiff?.screenshotAspect ?? loadedAspect?.aspect ?? DEFAULT_SCREENSHOT_RATIO;
   const hasAfter = Boolean(screenDiff?.afterScreenshot);
   const setAspect = useCallback((value: number, side: "before" | "after") => {

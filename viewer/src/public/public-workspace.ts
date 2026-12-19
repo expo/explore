@@ -61,12 +61,12 @@ function comparisonStatus(surface: Surface): BuildComparisonEntry["status"] {
  * screenshots are one pixel per point; Android's are in the screenshot's own pixels, since the report does not
  * know the screen's density.
  */
-function regionMove(region: NonNullable<NonNullable<Surface["visual"]>["regions"]>[number], platform: "ios" | "android" | undefined): RegionMove | undefined {
+function regionMove(region: NonNullable<NonNullable<Surface["visual"]>["regions"]>[number], platform: "ios" | "android" | "web" | undefined): RegionMove | undefined {
   const { shift, rect, normalizedRect } = region;
   if (!shift || !(normalizedRect.width > 0) || !(normalizedRect.height > 0)) return undefined;
   const imageWidth = (rect.width * 100) / normalizedRect.width;
   const imageHeight = (rect.height * 100) / normalizedRect.height;
-  return { x: (shift.x * 100) / imageWidth, y: (shift.y * 100) / imageHeight, amount: { x: shift.x, y: shift.y }, unit: platform === "android" ? "px" : "pt" };
+  return { x: (shift.x * 100) / imageWidth, y: (shift.y * 100) / imageHeight, amount: { x: shift.x, y: shift.y }, unit: platform === "android" || platform === "web" ? "px" : "pt" };
 }
 
 /** The side's route exists and was planned, but its capture ended without a screenshot. */
@@ -268,6 +268,8 @@ function sidePayload(review: PublicReview, side: Side): { map: ExploreMap; cover
       environment: {
         ...(review.runtime.device ? { deviceModel: review.runtime.device.model, osVersion: review.runtime.device.osVersion } : {}),
         ...(review.runtime.colorSchemes ? { colorSchemes: [...review.runtime.colorSchemes] } : {}),
+        // Web reports name the browser viewport they captured, so the Viewer can say which one this is.
+        ...(validViewport(review.runtime.viewport) ? { viewport: { width: review.runtime.viewport!.width, height: review.runtime.viewport!.height } } : {}),
       },
       // This map projects an inventory, not an exploration session with action/time budgets.
       limits,
@@ -652,6 +654,15 @@ export function publicReviewProjection(review: PublicReview): ViewerReviewProjec
 function runTarget(value: unknown): RunTarget | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const { id, platform, label } = value as Record<string, unknown>;
-  if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(id) || (platform !== "ios" && platform !== "android")) return undefined;
-  return { id, platform, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : platform === "ios" ? "iOS" : "Android" };
+  if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(id) || (platform !== "ios" && platform !== "android" && platform !== "web")) return undefined;
+  return { id, platform, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 120) : RUN_PLATFORM_LABELS[platform] };
+}
+
+const RUN_PLATFORM_LABELS: Record<RunTarget["platform"], string> = { ios: "iOS", android: "Android", web: "Web" };
+
+/** A web report's viewport: two positive integer sizes no browser window exceeds. */
+function validViewport(value: unknown): value is { width: number; height: number } {
+  if (typeof value !== "object" || value === null) return false;
+  const { width, height } = value as Record<string, unknown>;
+  return [width, height].every(size => typeof size === "number" && Number.isInteger(size) && size > 0 && size <= 16_384);
 }

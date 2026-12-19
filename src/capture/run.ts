@@ -1,3 +1,4 @@
+import { restoreFrames } from "./restore-frames.js";
 import { appearanceArgs, argentColorSchemes, bundleColorSchemes, mergeSchemeOutcomes, resolveColorSchemes, routeIdOfScreen, schemeScreenId, type AppearanceSetting, type ColorScheme } from "./appearance.js";
 import { assertNoCaptureHealthIssues, capturedEvidenceInDoubt, captureHealthIssues, partitionCaptureHealthIssues } from "./health.js";
 import { type RouteResetSetting } from "./route-reset.js";
@@ -9,9 +10,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { assertDecodedPng } from "../shared/png-evidence.js";
 import { AGENT_ACCEPTANCE_POLICY, assertAgentAcceptance, validateCapturePlan, type AgentAcceptedFrame, type BundleLaunchCapture, type CaptureBundle } from "../contracts/capture.js";
-import { sourceRouteNames } from "../contracts/source-route.js";
+import { sourceRouteNames } from "../source/route-providers/route-id.js";
 import type { SourceCapturePlan } from "../source/capture-plan.js";
-import { CONTRACT, type ExploreMap, type Platform, type RunStatus } from "../types.js";
+import { CONTRACT, type ExploreMap, type MobilePlatform, type Platform, type RunStatus, type ViewportSpec } from "../types.js";
 import { ExploreStore, validateMap } from "../map/store.js";
 import { CiError, environmentSecrets, serializeCiError, toCiError } from "../shared/ci-errors.js";
 import type { CaptureSetupAction, DevicePose } from "../config/explore-config.js";
@@ -53,7 +54,7 @@ export type CiMapOptions = {
   useLocalEasSession?: boolean;
   project: string; mapDirectory: string; outputDirectory: string;
   name: string; buildId: string; buildVersion: string; gitCommit: string;
-  platform: Platform; bundleId: string; scheme?: string; device: string; easProfile: string; expoToken: string;
+  platform: MobilePlatform; bundleId: string; scheme?: string; device: string; easProfile: string; expoToken: string;
   planPath: string; side?: "base" | "head"; setup?: readonly CaptureSetupStep[]; reuseDirectory?: string;
   agent?: CiAgentRuntimeOptions;
   maxScreens: number; maxActions: number; maxDurationMinutes: number; forceFreshBuild: boolean;
@@ -101,8 +102,8 @@ export type CiMapOptions = {
   signal?: AbortSignal;
 };
 export type SimulatorRuntimeMetadata = {
-  provider: "eas-simulator" | "local-simulator"; controller: "agent-device" | "argent"; controllerPackageVersion: string;
-  easCliVersion: string; platform: Platform; deviceModel: string; osVersion: string; locale: string;
+  provider: "eas-simulator" | "local-simulator" | "playwright-browser"; controller: "agent-device" | "argent" | "playwright"; controllerPackageVersion: string;
+  easCliVersion?: string; platform: Platform; deviceModel: string; osVersion: string; browser?: string; viewport?: ViewportSpec; locale: string;
   orientation: "portrait" | "landscape"; colorScheme: "light" | "dark" | "system"; colorSchemes?: ColorScheme[];
   sessionLifecycle: "stopped";
 };
@@ -195,7 +196,7 @@ export function revisionSetup(setup: readonly CaptureSetupStep[], plan: SourceCa
 }
 
 /** Source-plan capture. App state is observed as it runs; optional agents cannot change the inventory. */
-export async function runCiMap(input: Omit<CiMapOptions, "platform"> & { platform?: Platform }): Promise<CiMapResult> {
+export async function runCiMap(input: Omit<CiMapOptions, "platform"> & { platform?: MobilePlatform }): Promise<CiMapResult> {
   const options: CiMapOptions = { ...input, platform: input.platform ?? "ios" };
   const timings = createTimings({ path: options.timingsPath, labels: { side: options.timingsSide ?? options.side, pass: options.appearancePass?.capture.join("+") },
     secrets: [options.expoToken, ...environmentSecrets(options.environment ?? process.env)] });
@@ -311,38 +312,8 @@ async function executeCiMap(options: CiMapOptions, setStage: (stage: string) => 
       if (!cachedScheme) outcomes[routeId] = { ...outcome, screenshotSha256: frame.sha256 };
     }
     if (Object.keys(cachedImages).length) {
-      // Restore only the exact verified observations. A partial cache can also
-      // contain failed/unverified frames that must disappear before recapture.
-      const observations = Object.entries(cachedImages).map(([id, frame]) => cachedMap.observations.find(value => value.screenId === id
-        && cachedMap.artifacts.some(artifact => artifact.id === value.screenshotArtifactId && artifact.path === frame.path && artifact.sha256 === frame.sha256))!);
-      const observationIds = new Set(observations.map(value => value.id));
-      const variantIds = new Set(observations.map(value => value.variantId));
-      const elementIds = new Set(observations.flatMap(value => value.elementIds));
-      const artifactIds = new Set(observations.flatMap(value => [value.screenshotArtifactId, value.accessibilityArtifactId]));
       map = newCaptureMap(options);
-      map.observations = observations;
-      map.artifacts = cachedMap.artifacts.filter(value => artifactIds.has(value.id));
-      map.variants = cachedMap.variants.filter(value => variantIds.has(value.id)).map(value => ({
-        ...value, observationIds: value.observationIds.filter(id => observationIds.has(id)),
-      }));
-      map.elements = cachedMap.elements.filter(value => elementIds.has(value.id)).map(value => {
-        const retained = value.observationIds.filter(id => observationIds.has(id));
-        return { ...value, observationIds: retained, firstSeenObservationId: retained[0]!, lastSeenObservationId: retained.at(-1)! };
-      });
-      map.screens = cachedMap.screens.filter(value => cachedImages[value.id]).map(value => ({
-        ...value, observationIds: value.observationIds.filter(id => observationIds.has(id)),
-        variantIds: value.variantIds.filter(id => variantIds.has(id)), elementIds: value.elementIds.filter(id => elementIds.has(id)), visits: 1,
-      }));
-      if (!map.screens.some(screen => screen.start)) map.screens[0]!.start = true;
-      for (const artifact of map.artifacts) {
-        const source = resolve(cacheRoot, artifact.path);
-        if (!isWithin(cacheRoot, source) || source === cacheRoot) throw new Error("Restored artifact path escapes its cache");
-        await assertNoSymlinkAncestors(cacheRoot, source, "restored artifact");
-        const target = resolve(mapDirectory, artifact.path);
-        if (!isWithin(mapDirectory, target) || target === mapDirectory) throw new Error("Restored artifact path escapes the map");
-        await mkdir(dirname(target), { recursive: true });
-        await copyFile(source, target);
-      }
+      await restoreFrames(map, mapDirectory, cachedMap, cacheRoot, cachedImages);
       // The restored frames include every `<route>@<scheme>` the baseline captured, so the exported bundle must list
       // the same schemes: a fully reused light+dark baseline otherwise exports its dark frames as unexpected targets.
       colorSchemes = bundleColorSchemes(cachedBundle);
@@ -420,7 +391,7 @@ async function executeCiMap(options: CiMapOptions, setStage: (stage: string) => 
         capturedAt: observation.capturedAt, sourceCommit: options.gitCommit, buildId: frameBuildId! };
     }
     const metadata: SimulatorRuntimeMetadata | null = runtime ? { provider: runtime.provider, controller: runtime.controller,
-      controllerPackageVersion: runtime.controllerPackageVersion, easCliVersion: runtime.easCliVersion, platform: runtime.platform,
+      controllerPackageVersion: runtime.controllerPackageVersion, ...(runtime.easCliVersion ? { easCliVersion: runtime.easCliVersion } : {}), platform: runtime.platform,
       deviceModel: runtime.deviceModel, osVersion: runtime.osVersion, locale: runtime.locale, orientation: runtime.orientation,
       colorScheme: runtime.colorScheme, ...(colorSchemes.length > 1 ? { colorSchemes: [...colorSchemes] } : {}), sessionLifecycle: "stopped" } : null;
     const launchRecords: NonNullable<CaptureBundle["launch"]> = {};

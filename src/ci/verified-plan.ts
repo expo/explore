@@ -96,6 +96,7 @@ export async function buildVerifiedPlan(options: {
     ...(config.navigation.entry ? { entry: config.navigation.entry } : {}),
     ...(config.app.scheme ? { scheme: config.app.scheme } : {}),
     ...(config.parameters ? { parameters: config.parameters } : {}),
+    ...(config.web?.routes ? { routes: config.web.routes } : {}),
     platform: config.app.platform,
   };
   const source = new URL(import.meta.url).pathname.endsWith(".ts");

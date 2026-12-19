@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
+export { diffScreenshotsInNode, diffDecodedFrames } from "./pixel-diff.js";
+
 export type VisualDiffRegion = {
   index: number;
   rect: { x: number; y: number; width: number; height: number };

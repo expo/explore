@@ -19,6 +19,317 @@ const MAX_OPERATIONS = 60_000;
 const scriptFile = /\.[cm]?[jt]sx?$/;
 const NATIVE_TABS = "expo-router/unstable-native-tabs";
 const assetFile = /\.(?:css|scss|sass|less|styl|json|png|jpe?g|webp|gif|svg|avif|heic|ico|ttf|otf|woff2?|mp[34]|wav|m4a|aac|webm|mov|pdf)$/i;
+const WEB_EXTERNAL_URL = /^(?:https?:|mailto:|tel:|javascript:|data:|\/\/)/i;
+const WEB_TEMPLATE_WILDCARD = "\u0001";
+
+function webScriptKind(file: string): ts.ScriptKind {
+  if (/\.tsx$/i.test(file)) return ts.ScriptKind.TSX;
+  if (/\.jsx$/i.test(file)) return ts.ScriptKind.JSX;
+  if (/\.[cm]?ts$/i.test(file)) return ts.ScriptKind.TS;
+  return ts.ScriptKind.JSX;
+}
+
+function isDynamicPatternSegment(segment: string): "single" | "catchall" | "optional-catchall" | "optional-single" | null {
+  if (/^\[\[\.\.\.[^\]]+\]\]$/.test(segment)) return "optional-catchall";
+  if (/^\[\.\.\.[^\]]+\]$/.test(segment)) return "catchall";
+  if (/^\[[^\]]+\]$/.test(segment)) return "single";
+  if (/^:[A-Za-z0-9_]+\?$/.test(segment)) return "optional-single";
+  if (/^:[A-Za-z0-9_]+$/.test(segment)) return "single";
+  return null;
+}
+
+function matchesDynamicPattern(targetSegments: readonly string[], patternSegments: readonly string[]): boolean {
+  let ti = 0;
+  let pi = 0;
+  while (pi < patternSegments.length) {
+    const pat = patternSegments[pi]!;
+    const kind = isDynamicPatternSegment(pat);
+    if (kind === "optional-catchall") {
+      return true;
+    }
+    if (kind === "catchall") {
+      return ti < targetSegments.length;
+    }
+    if (kind === "optional-single") {
+      if (ti < targetSegments.length) ti += 1;
+      pi += 1;
+      continue;
+    }
+    if (ti >= targetSegments.length) return false;
+    const target = targetSegments[ti]!;
+    if (kind === "single") {
+      ti += 1;
+      pi += 1;
+      continue;
+    }
+    if (target.includes(WEB_TEMPLATE_WILDCARD) || target !== pat) return false;
+    ti += 1;
+    pi += 1;
+  }
+  return ti === targetSegments.length;
+}
+
+function matchWebDestination(rawTarget: string, surface: SourceRoute, routes: readonly SourceRoute[]): string[] {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || trimmed.startsWith("#") || WEB_EXTERNAL_URL.test(trimmed)) return [];
+  const withoutHashOrQuery = trimmed.split(/[?#]/)[0]!;
+  if (!withoutHashOrQuery || withoutHashOrQuery.includes("\\")) return [];
+
+  let normalized = withoutHashOrQuery;
+  if (normalized.startsWith(".")) {
+    const basePath = surface.path?.split("?")[0] ?? (surface.logicalPath.startsWith("/") ? surface.logicalPath : "/");
+    normalized = posix.normalize(posix.join(posix.dirname(basePath), normalized));
+  } else if (normalized.startsWith("/")) {
+    normalized = posix.normalize(normalized);
+  } else {
+    return [];
+  }
+  if (!normalized.startsWith("/") || normalized.startsWith("//") || normalized.includes("..")) return [];
+  if (normalized.length > 1) normalized = normalized.replace(/\/$/, "");
+
+  const hasWildcard = normalized.includes(WEB_TEMPLATE_WILDCARD);
+  if (!hasWildcard) {
+    const exactMatches = routes
+      .filter((candidate) => {
+        const candidatePath = candidate.path?.split("?")[0];
+        const candidateRoute = candidate.route.split("?")[0];
+        return candidatePath === normalized || candidateRoute === normalized || candidate.logicalPath === normalized;
+      })
+      .map((candidate) => candidate.id);
+    if (exactMatches.length > 0) return exactMatches;
+
+    const htmlCandidates = normalized === "/"
+      ? ["/index.html", "/index.htm"]
+      : [`${normalized}/index.html`, `${normalized}/index.htm`, `${normalized}.html`, `${normalized}.htm`];
+    const htmlMatches = routes
+      .filter((candidate) => {
+        const candidatePath = candidate.path?.split("?")[0];
+        return candidatePath !== undefined && htmlCandidates.includes(candidatePath);
+      })
+      .map((candidate) => candidate.id);
+    if (htmlMatches.length > 0) return htmlMatches;
+  }
+
+  const targetSegments = normalized.split("/").filter(Boolean);
+  return routes
+    .filter((candidate) => {
+      if (!candidate.logicalPath.startsWith("/")) return false;
+      const patternSegments = candidate.logicalPath.split("/").filter(Boolean);
+      const hasDynamic = patternSegments.some((segment) => isDynamicPatternSegment(segment) !== null);
+      if (!hasDynamic) return false;
+      return matchesDynamicPattern(targetSegments, patternSegments);
+    })
+    .map((candidate) => candidate.id);
+}
+
+function readStaticTargetExpression(expr: ts.Expression): string | undefined {
+  const node = unwrapped(expr);
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isTemplateExpression(node)) {
+    let pattern = node.head.text;
+    for (const span of node.templateSpans) {
+      pattern += `${WEB_TEMPLATE_WILDCARD}${span.literal.text}`;
+    }
+    return pattern;
+  }
+  return undefined;
+}
+
+function isRouterLikeReceiver(expr: ts.Expression): boolean {
+  const node = unwrapped(expr);
+  if (ts.isIdentifier(node)) return /(?:router|nav|history)/i.test(node.text);
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) return /^use(?:Router|Navigate)$/i.test(node.expression.text);
+  if (ts.isPropertyAccessExpression(node)) return /(?:router|nav)/i.test(node.name.text);
+  return false;
+}
+
+function hasReplaceOption(arg: ts.Expression | undefined): boolean {
+  if (!arg) return false;
+  const node = unwrapped(arg);
+  if (!ts.isObjectLiteralExpression(node)) return false;
+  return node.properties.some(
+    (prop) => ts.isPropertyAssignment(prop)
+      && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
+      && prop.name.text === "replace"
+      && unwrapped(prop.initializer).kind === ts.SyntaxKind.TrueKeyword,
+  );
+}
+
+function extractWebNavigation(
+  routes: readonly SourceRoute[],
+  files: SourceSnapshot,
+  platform: "ios" | "android" | "web",
+): NavigationGraph {
+  const alias = readTsconfigAlias(files.get("tsconfig.json"));
+  const extensions = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""]
+    .flatMap((suffix) => ["tsx", "ts", "jsx", "js"].map((ext) => `${suffix}.${ext}`))
+    .concat([".mjs", ".cjs"]);
+
+  const resolveModule = (specifier: string, importer: string): string | undefined => {
+    const clean = specifier.split(/[?#]/)[0]!;
+    if (!clean) return undefined;
+    const base = resolveTsconfigAlias(alias, clean)
+      ?? (clean.startsWith(".") ? posix.normalize(posix.join(posix.dirname(importer), clean)).replace(/^\.\//, "")
+        : resolveTsconfigBaseUrl(alias, clean));
+    if (!base || base.startsWith("../")) return undefined;
+    const withoutJs = /\.[cm]?jsx?$/.test(base) ? base.replace(/\.[cm]?jsx?$/, "") : base;
+    return [
+      ...extensions.map((ext) => base + ext),
+      base,
+      ...extensions.map((ext) => `${base}/index${ext}`),
+      ...extensions.map((ext) => withoutJs + ext),
+    ].find((candidate) => scriptFile.test(candidate) && files.has(candidate));
+  };
+
+  const astCache = new Map<string, ts.SourceFile>();
+  const parseFile = (path: string): ts.SourceFile | undefined => {
+    const cached = astCache.get(path);
+    if (cached) return cached;
+    const text = files.get(path);
+    if (text === undefined || !scriptFile.test(path)) return undefined;
+    const ast = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, webScriptKind(path));
+    astCache.set(path, ast);
+    return ast;
+  };
+
+  const allRouteFiles = new Set(routes.map((route) => route.routeFile));
+  const edges = new Map<string, NavigationEdge>();
+  const addEdge = (from: string, to: string, kind: NavigationEdge["kind"], sourceFile: string): void => {
+    if (from === to) return;
+    const edge: NavigationEdge = { from, to, kind, sourceFile, provenance: "source" };
+    edges.set(JSON.stringify(edge), edge);
+    if (edges.size > 50_000) throw new Error("Source navigation exceeds 50,000 edges");
+  };
+
+  const scanHtml = (surface: SourceRoute, file: string): void => {
+    const html = (files.get(file) ?? "").replace(/<!--[\s\S]*?-->/g, "");
+    const anchorTag = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+    for (const match of html.matchAll(anchorTag)) {
+      const href = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+      for (const target of matchWebDestination(href, surface, routes)) {
+        addEdge(surface.id, target, "navigate", file);
+      }
+    }
+  };
+
+  const scanScript = (surface: SourceRoute, startFile: string): void => {
+    const visited = new Set<string>();
+    const queue = [startFile];
+    while (queue.length > 0 && visited.size < 64) {
+      const file = queue.shift()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+      const ast = parseFile(file);
+      if (!ast) continue;
+
+      for (const statement of ast.statements) {
+        if ((ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
+          && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
+          const resolved = resolveModule(statement.moduleSpecifier.text, file);
+          if (resolved && !visited.has(resolved) && (!allRouteFiles.has(resolved) || resolved === startFile)) {
+            queue.push(resolved);
+          }
+        }
+      }
+
+      const visit = (node: ts.Node): void => {
+        if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+          const tag = node.tagName;
+          const tagName = ts.isIdentifier(tag) ? tag.text : ts.isPropertyAccessExpression(tag) ? tag.name.text : undefined;
+          const attr = (name: string): { present: boolean; expr?: ts.Expression } => {
+            for (const prop of node.attributes.properties) {
+              if (!ts.isJsxAttribute(prop) || prop.name.getText() !== name) continue;
+              if (!prop.initializer) return { present: true };
+              if (ts.isStringLiteral(prop.initializer)) return { present: true, expr: prop.initializer };
+              if (ts.isJsxExpression(prop.initializer) && prop.initializer.expression) {
+                return { present: true, expr: prop.initializer.expression };
+              }
+              return { present: true };
+            }
+            return { present: false };
+          };
+
+          if (tagName === "a") {
+            const href = attr("href").expr;
+            const targetText = href ? readStaticTargetExpression(href) : undefined;
+            if (targetText) {
+              for (const target of matchWebDestination(targetText, surface, routes)) {
+                addEdge(surface.id, target, "navigate", file);
+              }
+            }
+          } else if (tagName === "Link" || tagName === "NavLink") {
+            const replaceProp = attr("replace");
+            const isReplace = replaceProp.present && (!replaceProp.expr || unwrapped(replaceProp.expr).kind === ts.SyntaxKind.TrueKeyword);
+            const destExpr = attr("to").expr ?? attr("href").expr;
+            const targetText = destExpr ? readStaticTargetExpression(destExpr) : undefined;
+            if (targetText) {
+              for (const target of matchWebDestination(targetText, surface, routes)) {
+                addEdge(surface.id, target, isReplace ? "replace" : "push", file);
+              }
+            } else if (surface.provider === "react-navigation") {
+              const screenExpr = attr("screen").expr;
+              const screenName = screenExpr && ts.isStringLiteralLike(unwrapped(screenExpr))
+                ? (unwrapped(screenExpr) as ts.StringLiteralLike).text
+                : undefined;
+              if (screenName) {
+                for (const candidate of routes) {
+                  if (candidate.route === screenName) addEdge(surface.id, candidate.id, "navigate", file);
+                }
+              }
+            }
+          } else if (tagName === "Navigate" || tagName === "Redirect") {
+            const destExpr = attr("to").expr ?? attr("href").expr;
+            const targetText = destExpr ? readStaticTargetExpression(destExpr) : undefined;
+            if (targetText) {
+              for (const target of matchWebDestination(targetText, surface, routes)) {
+                addEdge(surface.id, target, "redirect", file);
+              }
+            }
+          }
+        } else if (ts.isCallExpression(node) && node.arguments[0]) {
+          const arg0 = readStaticTargetExpression(node.arguments[0]);
+          if (arg0 && (arg0.startsWith("/") || arg0.startsWith("."))) {
+            if (ts.isIdentifier(node.expression)) {
+              const name = node.expression.text;
+              if (name === "navigate") {
+                const kind = hasReplaceOption(node.arguments[1]) ? "replace" : "navigate";
+                for (const target of matchWebDestination(arg0, surface, routes)) addEdge(surface.id, target, kind, file);
+              } else if (name === "redirect") {
+                for (const target of matchWebDestination(arg0, surface, routes)) addEdge(surface.id, target, "redirect", file);
+              }
+            } else if (ts.isPropertyAccessExpression(node.expression)) {
+              const method = node.expression.name.text;
+              if (method === "navigate") {
+                const kind = hasReplaceOption(node.arguments[1]) ? "replace" : "navigate";
+                for (const target of matchWebDestination(arg0, surface, routes)) addEdge(surface.id, target, kind, file);
+              } else if ((method === "push" || method === "replace") && isRouterLikeReceiver(node.expression.expression)) {
+                for (const target of matchWebDestination(arg0, surface, routes)) addEdge(surface.id, target, method, file);
+              }
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(ast);
+    }
+  };
+
+  for (const surface of routes) {
+    if (/\.html?$/i.test(surface.routeFile)) scanHtml(surface, surface.routeFile);
+    else if (scriptFile.test(surface.routeFile)) scanScript(surface, surface.routeFile);
+  }
+
+  return validateNavigationGraph({
+    contract: "explore.navigation",
+    edges: [...edges.values()].sort((a, b) => {
+      const left = JSON.stringify(a);
+      const right = JSON.stringify(b);
+      return left < right ? -1 : left > right ? 1 : 0;
+    }),
+    modalSurfaceIds: [],
+    unresolved: [],
+  }, routes.map((surface) => surface.id));
+}
 
 function merge(values: Evaluation[]): Evaluation {
   const result = [...new Set(values.flatMap((value) => value.values))];
@@ -52,6 +363,9 @@ function isObject(value: Value): value is { [key: string]: Value } {
 export function extractSourceNavigation(routes: readonly SourceRoute[], files: SourceSnapshot, analysis: { entry?: string; platform?: "ios" | "android" | "web" } = {}): NavigationGraph {
   routes = validateSourceRoutes(routes);
   if (routes.length > 5_000 || files.size > 50_000) throw new Error("Source navigation inventory exceeds its analysis limit");
+  if (routes.length > 0 && routes.some((route) => route.provider !== "expo-router")) {
+    return extractWebNavigation(routes, files, analysis.platform ?? "web");
+  }
   const appDir = detectAppDir(files, analysis.entry);
   const platform = analysis.platform ?? "ios";
   const extensions = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""].flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`)).concat([".mjs", ".cjs"]);
@@ -481,6 +795,15 @@ export function extractSourceNavigation(routes: readonly SourceRoute[], files: S
             return value && ts.isJsxExpression(value) ? value.expression : value && ts.isStringLiteral(value) ? value : undefined;
           };
           if (component === "Link" || component === "Redirect") record(node, attribute("href"), component === "Redirect" ? "redirect" : "push", env);
+          if (platform === "web" && ts.isIdentifier(node.tagName) && node.tagName.text === "a") {
+            const href = attribute("href");
+            const literalHref = href ? unwrapped(href) : undefined;
+            if (literalHref && ts.isStringLiteralLike(literalHref)) {
+              for (const target of matchWebDestination(literalHref.text, surface, routes)) {
+                addEdge(surface.id, target, "navigate", node.getSourceFile().fileName.slice(1));
+              }
+            }
+          }
           // <NativeTabs.Trigger name> (or the NativeTabTrigger export) registers a route only as a child of <NativeTabs>.
           const trigger = outerTabChildren && (ts.isPropertyAccessExpression(node.tagName) && node.tagName.name.text === "Trigger"
             ? expoImport(node.tagName.expression, NATIVE_TABS) === "NativeTabs" : expoImport(node.tagName, NATIVE_TABS) === "NativeTabTrigger");

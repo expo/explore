@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { spawnSync } from "node:child_process";
 import ts from "typescript";
+import { hasReactRouterDeclarations } from "./route-providers/react-router.js";
 import type { SourceChange } from "./git-diff.js";
 import { validateSourceRoutes, type SourceRoute } from "../contracts/source-route.js";
 import { readTsconfigAlias, resolveTsconfigAlias, resolveTsconfigBaseUrl } from "../shared/tsconfig-alias.js";
@@ -8,7 +9,22 @@ import { readTsconfigAlias, resolveTsconfigAlias, resolveTsconfigBaseUrl } from 
 /** Repository path → file text at one exact commit. Non-source files carry an empty string. */
 export type SourceSnapshot = ReadonlyMap<string, string>;
 
-/** Read every tracked file name at an exact commit, plus the text of TypeScript/JavaScript sources and tsconfig files. */
+const SNAPSHOT_TEXT_FILE = /\.[cm]?[jt]sx?$|\.(?:json|html?|css|scss|mdx)$/i;
+const EXTERNAL_URL = /^(?:https?:|\/\/|data:|mailto:|tel:|javascript:|#)/i;
+const HTML_LOCAL_ASSET_EXT = /\.(?:css|scss|[cm]?[jt]sx?)(?:[?#]|$)/i;
+const STYLESHEET = /\.(?:css|scss)$/i;
+const NEXT_LAYOUT_EXTENSIONS = ["tsx", "ts", "jsx", "js"] as const;
+
+function stripHtmlComments(html: string): string {
+  return html.replace(/<!--[\s\S]*?-->/g, "");
+}
+
+function readHtmlAttribute(attrs: string, name: string): string | undefined {
+  const match = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i").exec(attrs);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? "").trim() : undefined;
+}
+
+/** Read every tracked file name at an exact commit, plus the text of source, config, HTML, CSS, and MDX files. */
 export function readSourceSnapshot(repository: string, commit: string): SourceSnapshot {
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("A full commit SHA is required");
   const git = (args: string[]) => {
@@ -23,9 +39,8 @@ export function readSourceSnapshot(repository: string, commit: string): SourceSn
     const match = /^\d{6} (?:blob|commit) ([a-f0-9]{40})\t([\s\S]+)$/.exec(entry);
     if (!match) throw new Error("Could not read a source snapshot tree entry");
     const blob = match[1]!; const path = match[2]!;
-    if (/(?:^|\/)(?:node_modules|\.git)\//.test(path) || /(?:^|\/)surfaces?\.json$/.test(path)) continue;
-    snapshot.set(path, /\.[cm]?[jt]sx?$/.test(path) || /\.json$/.test(path)
-      ? git(["show", blob]) : "");
+    if (/(?:^|\/)(?:node_modules|\.git|\.next)\//.test(path) || /(?:^|\/)surfaces?\.json$/.test(path)) continue;
+    snapshot.set(path, SNAPSHOT_TEXT_FILE.test(path) ? git(["show", blob]) : "");
   }
   return snapshot;
 }
@@ -49,21 +64,146 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
   const alias = readTsconfigAlias(files.get("tsconfig.json"));
   if (alias.unsupported) unresolved.add("Custom TypeScript module resolution requires conservative capture");
   const cache = new Map<string, string[]>();
+
   const resolveModule = (importer: string, specifier: string): string | undefined => {
-    const base = resolveTsconfigAlias(alias, specifier)
-      ?? (specifier.startsWith(".") ? posix.normalize(posix.join(posix.dirname(importer), specifier))
-        : resolveTsconfigBaseUrl(alias, specifier));
+    const clean = specifier.split(/[?#]/)[0]!;
+    if (!clean) return undefined;
+    const rootRelative = platform === "web" && clean.startsWith("/") && !clean.startsWith("//");
+    const base = rootRelative ? posix.normalize(clean).slice(1) : resolveTsconfigAlias(alias, clean)
+      ?? (clean.startsWith(".") ? posix.normalize(posix.join(posix.dirname(importer), clean))
+        : resolveTsconfigBaseUrl(alias, clean));
     if (!base) return undefined;
     // Metro tries a platform suffix with every extension before the next suffix, so `Foo.ios.ts` beats `Foo.tsx`.
-    const extensions = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""].flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`)).concat([".mjs", ".cjs", ".json"]);
-    return [...extensions.map((ext) => base + ext), base,
-      ...extensions.map((ext) => `${base}/index${ext}`)].find((candidate) => !/(?:^|\/)surfaces?\.json$/.test(candidate) && files.has(candidate));
+    const extensions = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""]
+      .flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`))
+      .concat([".mjs", ".cjs", ".json"]);
+    const styleExtensions = [".css", ".module.css", ".scss"];
+    const withoutJs = /\.[cm]?jsx?$/.test(base) ? base.replace(/\.[cm]?jsx?$/, "") : undefined;
+    const candidates = [
+      ...extensions.map((ext) => base + ext),
+      base,
+      ...(withoutJs ? extensions.map((ext) => withoutJs + ext) : []),
+      ...styleExtensions.map((ext) => base + ext),
+      ...extensions.map((ext) => `${base}/index${ext}`),
+    ];
+    return candidates.find((candidate) => !/(?:^|\/)surfaces?\.json$/.test(candidate) && files.has(candidate));
   };
-  const imports = (path: string): string[] => {
+
+  const resolveHtmlAsset = (htmlPath: string, rawRef: string): string | undefined => {
+    const trimmed = rawRef.trim();
+    if (!trimmed || EXTERNAL_URL.test(trimmed)) return undefined;
+    const clean = trimmed.split(/[?#]/)[0]!;
+    if (!clean) return undefined;
+    const bases: string[] = [];
+    if (clean.startsWith("/")) {
+      const rootRel = posix.normalize(clean).replace(/^\/+/, "");
+      if (rootRel && !rootRel.startsWith("..")) {
+        bases.push(rootRel);
+        bases.push(`public/${rootRel}`);
+      }
+    } else {
+      const rel = posix.normalize(posix.join(posix.dirname(htmlPath), clean)).replace(/^\.\//, "");
+      if (rel && !rel.startsWith("..")) bases.push(rel);
+    }
+    const exts = [".css", ".scss", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs"];
+    for (const base of bases) {
+      if (!/(?:^|\/)surfaces?\.json$/.test(base) && files.has(base)) return base;
+      const withoutJs = /\.[cm]?jsx?$/.test(base) ? base.replace(/\.[cm]?jsx?$/, "") : undefined;
+      for (const ext of exts) {
+        if (files.has(base + ext)) return base + ext;
+        if (withoutJs && files.has(withoutJs + ext)) return withoutJs + ext;
+      }
+    }
+    return undefined;
+  };
+
+  const resolveCssImport = (cssPath: string, rawRef: string): string | undefined => {
+    const trimmed = rawRef.trim();
+    if (!trimmed || EXTERNAL_URL.test(trimmed)) return undefined;
+    const clean = trimmed.split(/[?#]/)[0]!;
+    if (!clean) return undefined;
+    const base = clean.startsWith("/")
+      ? posix.normalize(clean).replace(/^\/+/, "")
+      : posix.normalize(posix.join(posix.dirname(cssPath), clean)).replace(/^\.\//, "");
+    if (!base || base.startsWith("..")) return undefined;
+    const dir = posix.dirname(base);
+    const stem = posix.basename(base);
+    const partial = dir === "." ? `_${stem}` : `${dir}/_${stem}`;
+    const candidates = [base, `${base}.css`, `${base}.scss`, partial, `${partial}.scss`, `${partial}.css`];
+    return candidates.find((candidate) => !/(?:^|\/)surfaces?\.json$/.test(candidate) && files.has(candidate));
+  };
+
+  const htmlDependencies = (path: string, entryOnly = false): string[] => {
+    const source = files.get(path);
+    if (source === undefined) { unresolved.add(`Missing runtime source: ${path}`); return []; }
+    const dependencies: string[] = [];
+    const cleaned = stripHtmlComments(source);
+    for (const match of cleaned.matchAll(/<link\b([^>]*)>/gi)) {
+      const attrs = match[1] ?? "";
+      const href = readHtmlAttribute(attrs, "href");
+      if (!href) continue;
+      const rel = (readHtmlAttribute(attrs, "rel") ?? "").toLowerCase();
+      // Preloading a route module or its stylesheet doesn't apply its styles globally.
+      if (entryOnly && !rel.split(/\s+/).includes("stylesheet")) continue;
+      if (rel && !/(?:stylesheet|modulepreload|preload)/.test(rel) && !HTML_LOCAL_ASSET_EXT.test(href)) continue;
+      const resolved = resolveHtmlAsset(path, href);
+      if (resolved) dependencies.push(resolved);
+    }
+    for (const match of cleaned.matchAll(/<script\b([^>]*)>/gi)) {
+      const attrs = match[1] ?? "";
+      const src = readHtmlAttribute(attrs, "src");
+      if (!src) continue;
+      const resolved = resolveHtmlAsset(path, src);
+      if (resolved) dependencies.push(resolved);
+    }
+    return [...new Set(dependencies)].sort();
+  };
+
+  const cssDependencies = (path: string): string[] => {
+    const source = files.get(path);
+    if (source === undefined) { unresolved.add(`Missing runtime source: ${path}`); return []; }
+    const dependencies: string[] = [];
+    const cleaned = source.replace(/\/\*[\s\S]*?\*\//g, "");
+    const importPattern = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s"']+))\s*\)|"([^"]+)"|'([^']+)')/gi;
+    for (const match of cleaned.matchAll(importPattern)) {
+      const raw = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? "").trim();
+      if (!raw || EXTERNAL_URL.test(raw)) continue;
+      const resolved = resolveCssImport(path, raw);
+      if (resolved) dependencies.push(resolved);
+      else if (raw.startsWith(".")) unresolved.add(`Unresolved runtime import: ${path} -> ${raw}`);
+    }
+    return [...new Set(dependencies)].sort();
+  };
+
+  const mdxDependencies = (path: string): string[] => {
+    const source = files.get(path);
+    if (source === undefined) { unresolved.add(`Missing runtime source: ${path}`); return []; }
+    const dependencies: string[] = [];
+    for (const match of source.matchAll(/^\s*import\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/gm)) {
+      const specifier = match[1]!;
+      const resolved = resolveModule(path, specifier);
+      if (resolved) dependencies.push(resolved);
+    }
+    return [...new Set(dependencies)].sort();
+  };
+
+  const imports = (path: string, sharedEntry = false): string[] => {
     const cached = cache.get(path);
     if (cached) return cached;
     const dependencies: string[] = [];
     cache.set(path, dependencies);
+    if (/\.html?$/i.test(path)) {
+      dependencies.push(...htmlDependencies(path));
+      return dependencies;
+    }
+    if (STYLESHEET.test(path)) {
+      dependencies.push(...cssDependencies(path));
+      return dependencies;
+    }
+    if (/\.mdx$/i.test(path)) {
+      dependencies.push(...mdxDependencies(path));
+      return dependencies;
+    }
     if (!/\.[cm]?[jt]sx?$/.test(path)) return dependencies;
     const source = files.get(path);
     if (source === undefined) { unresolved.add(`Missing runtime source: ${path}`); return dependencies; }
@@ -73,7 +213,9 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     }
     const add = (node: ts.Expression | undefined) => {
       if (!node || !ts.isStringLiteralLike(node)) {
-        unresolved.add(`Dynamic runtime import: ${path}`);
+        const matches = sharedEntry && node ? boundedTemplateMatches(path, node) : undefined;
+        if (matches !== undefined) dependencies.push(...matches);
+        else unresolved.add(`Dynamic runtime import: ${path}`);
         return;
       }
       const specifier = node.text;
@@ -99,26 +241,103 @@ export function surfaceDependencies(routes: readonly SourceRoute[], files: Sourc
     visit(ast);
     return dependencies;
   };
+
+  // Bound computed imports in the browser shell (e.g. `./locales/${locale}.js`) to
+  // their matching files. An unknown path still requires conservative capture.
+  const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const boundedTemplateMatches = (importer: string, node: ts.Expression): string[] | undefined => {
+    if (!ts.isTemplateExpression(node)) return undefined;
+    const head = node.head.text.split(/[?#]/)[0]!;
+    if (!head.startsWith("./") && !head.startsWith("../")) return undefined;
+    const lastSlash = head.lastIndexOf("/");
+    const rawDir = head.slice(0, lastSlash + 1);
+    const filePrefix = head.slice(lastSlash + 1);
+    const resolvedDir = posix.normalize(posix.join(posix.dirname(importer), rawDir));
+    if (resolvedDir === ".." || resolvedDir.startsWith("../")) return undefined;
+    const importerDir = posix.dirname(importer);
+    // Require either a deeper subdirectory (e.g. `./locales/`) or a non-empty filename prefix (e.g. `./locale-`).
+    const normalizedDir = resolvedDir === "." || resolvedDir === "./" ? "" : `${resolvedDir.replace(/\/+$/, "")}/`;
+    const normalizedImporterDir = importerDir === "." || importerDir === "./" ? "" : `${importerDir.replace(/\/+$/, "")}/`;
+    if (normalizedDir === normalizedImporterDir && !filePrefix) return undefined;
+    const tails = node.templateSpans.map(span => span.literal.text.split(/[?#]/)[0]!);
+    const lastTail = tails.at(-1) ?? "";
+    const middlePattern = tails.slice(0, -1).map(part => `[^/]+${escapeRegExp(part)}`).join("");
+    const suffixPattern = /\.[cm]?jsx?$/i.test(lastTail)
+      ? `${escapeRegExp(lastTail.replace(/\.[cm]?jsx?$/i, ""))}\\.[cm]?[jt]sx?`
+      : lastTail
+        ? escapeRegExp(lastTail)
+        : "(?:\\.[cm]?[jt]sx?|\\.json|\\.css|\\.scss)?";
+    const pattern = new RegExp(`^${escapeRegExp(normalizedDir + filePrefix)}${middlePattern}[^/]+${suffixPattern}$`, "i");
+    return [...files.keys()].filter(candidate => !/(?:^|\/)surfaces?\.json$/.test(candidate) && pattern.test(candidate)).sort();
+  };
+  const reactRouterShared = new Set<string>();
+  if (routes.some(route => route.provider === "react-router")) {
+    const assets = ["index.html", "index.htm", "public/index.html", "public/index.htm"]
+      .filter(path => files.has(path)).flatMap(path => htmlDependencies(path, true));
+    const scripts = assets.filter(path => /\.[cm]?[jt]sx?$/i.test(path));
+    if (!scripts.length) {
+      for (const path of files.keys()) {
+        if (/^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(path)) scripts.push(path);
+      }
+    }
+    // Stop at screen imports in the route table. An independent shell import of
+    // the same module (for example a title used by a header) is still shared.
+    const routeComponents = new Set(routes.flatMap(route => route.sourceFiles));
+    const pending = [...scripts, ...assets.filter(path => STYLESHEET.test(path))];
+    // A route table may itself declare a screen, including in a separate router module.
+    for (const file of routeComponents) {
+      if (files.has(file) && hasReactRouterDeclarations(files, file)) pending.push(file);
+    }
+    while (pending.length) {
+      const path = pending.pop()!;
+      if (reactRouterShared.has(path)) continue;
+      reactRouterShared.add(path);
+      const registersRoutes = files.has(path) && (hasReactRouterDeclarations(files, path)
+        || /\b(?:Component|element|lazy)\s*:/.test(files.get(path)!));
+      for (const dependency of imports(path, true)) {
+        if (!registersRoutes || !routeComponents.has(dependency)) pending.push(dependency);
+      }
+    }
+  }
+
   return {
     routes: routes.map((surface) => {
-        const visited = new Set<string>();
-        const pending = [surface.routeFile, ...surface.sourceFiles];
-        let directory = posix.dirname(surface.routeFile);
-        while (directory !== "." && directory !== "/") {
-          const suffixes = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""].flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`));
-          const layout = suffixes.map(suffix => `${directory}/_layout${suffix}`).find(path => files.has(path));
-          if (layout) pending.push(layout);
-          directory = posix.dirname(directory);
+      // The provider includes bindings used by inline components in sourceFiles.
+      // Walking the shell again here would pull in every sibling registration.
+      const visited = new Set<string>(surface.provider === "react-router" ? reactRouterShared : []);
+      const pending = [surface.routeFile, ...surface.sourceFiles];
+      let directory = posix.dirname(surface.routeFile);
+      while (directory !== "." && directory !== "/") {
+        const suffixes = [`.${platform}`, ...(platform === "web" ? [] : [".native"]), ""].flatMap(suffix => ["tsx", "ts", "jsx", "js"].map(ext => `${suffix}.${ext}`));
+        const layout = suffixes.map(suffix => `${directory}/_layout${suffix}`).find(path => files.has(path));
+        if (layout) pending.push(layout);
+        if (surface.provider === "nextjs-app") {
+          for (const kind of ["layout", "template"] as const) {
+            const nextLayout = NEXT_LAYOUT_EXTENSIONS.map(ext => `${directory}/${kind}.${ext}`).find(path => files.has(path));
+            if (nextLayout) pending.push(nextLayout);
+          }
         }
-        while (pending.length) {
-          const path = pending.pop()!;
-          if (visited.has(path)) continue;
-          visited.add(path);
-          pending.push(...imports(path));
+        directory = posix.dirname(directory);
+      }
+      if (surface.provider === "nextjs-pages") {
+        const pagesDir = surface.routeFile.startsWith("src/pages/")
+          ? "src/pages"
+          : surface.routeFile.startsWith("pages/")
+            ? "pages"
+            : surface.routeFile.split("/")[0]!;
+        for (const kind of ["_app", "_document"] as const) {
+          const shell = NEXT_LAYOUT_EXTENSIONS.map(ext => `${pagesDir}/${kind}.${ext}`).find(path => files.has(path));
+          if (shell) pending.push(shell);
         }
-        return { ...surface, sourceFiles: [...visited].sort() };
-      }),
+      }
+      while (pending.length) {
+        const path = pending.pop()!;
+        if (visited.has(path)) continue;
+        visited.add(path);
+        pending.push(...imports(path));
+      }
+      return { ...surface, sourceFiles: [...visited].sort() };
+    }),
     unresolved: [...unresolved].sort(),
   };
 }
-

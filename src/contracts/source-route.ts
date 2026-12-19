@@ -1,5 +1,17 @@
 import { appRoute, assertAllowedKeys, isRecord, requiredString, safeRepoPath, stableIdentifier } from "./source-validation.js";
 
+export const SOURCE_ROUTE_PROVIDERS = [
+  "expo-router",
+  "react-navigation",
+  "nextjs-app",
+  "nextjs-pages",
+  "react-router",
+  "static-html",
+  "web-spa",
+] as const;
+
+export type SourceRouteProvider = typeof SOURCE_ROUTE_PROVIDERS[number];
+
 /** A route discovered from committed application code. Runtime evidence is stored separately. */
 export type SourceRoute = {
   id: string;
@@ -16,24 +28,22 @@ export type SourceRoute = {
   redirectTo?: string;
   /** Proven destination paths; state may select any member. Runtime query values are not inferred. */
   redirectTargets?: string[];
-  provider: "expo-router" | "react-navigation";
+  provider: SourceRouteProvider;
   logicalPath: string;
 };
-
-/** Every name config can use for a route: its id, source route, logical path, or link path with or without its query. */
-export function sourceRouteNames(route: SourceRoute): string[] {
-  return [route.id, route.route, route.logicalPath, ...(route.path ? [route.path, route.path.split("?")[0]!] : [])];
-}
 
 export function validateSourceRoute(value: unknown, label = "source route"): SourceRoute {
   if (!isRecord(value)) throw new Error(`${label} must be an object`);
   assertAllowedKeys(value, ["id", "kind", "route", "routeFile", "sourceFiles", "variant", "title", "path", "parameters", "pathParameters", "redirectTo", "redirectTargets", "provider", "logicalPath"], label);
   const id = stableIdentifier(value.id, `${label}.id`);
   if (value.kind !== "screen" && value.kind !== "redirect") throw new Error(`${label}.kind is invalid`);
-  if (value.provider !== "expo-router" && value.provider !== "react-navigation") throw new Error(`${label}.provider is invalid`);
+  if (typeof value.provider !== "string" || !(SOURCE_ROUTE_PROVIDERS as readonly string[]).includes(value.provider)) {
+    throw new Error(`${label}.provider is invalid`);
+  }
+  const provider = value.provider as SourceRouteProvider;
   const route = requiredString(value.route, `${label}.route`);
   if (!route.trim() || /[\u0000-\u001f\u007f]/.test(route)) throw new Error(`${label}.route must not contain control characters or be blank`);
-  if (value.provider === "expo-router") appRoute(route, `${label}.route`);
+  if (provider !== "react-navigation") appRoute(route, `${label}.route`);
   const routeFile = safeRepoPath(requiredString(value.routeFile, `${label}.routeFile`), `${label}.routeFile`);
   if (!Array.isArray(value.sourceFiles) || value.sourceFiles.length > 50_000) throw new Error(`${label}.sourceFiles must be an array`);
   const sourceFiles = [...new Set(value.sourceFiles.map((file, index) => safeRepoPath(requiredString(file, `${label}.sourceFiles[${index}]`), `${label}.sourceFiles[${index}]`)))].sort();
@@ -48,7 +58,7 @@ export function validateSourceRoute(value: unknown, label = "source route"): Sou
   const result: SourceRoute = {
     id, kind: value.kind, route, routeFile, sourceFiles,
     variant: requiredString(value.variant, `${label}.variant`), path,
-    provider: value.provider, logicalPath,
+    provider, logicalPath,
     ...(value.title === undefined ? {} : { title: requiredString(value.title, `${label}.title`) }),
     ...(value.parameters === undefined ? {} : { parameters }),
     ...(value.redirectTo === undefined ? {} : { redirectTo: requiredString(value.redirectTo, `${label}.redirectTo`) }),

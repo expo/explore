@@ -663,6 +663,10 @@ function ConnectionCanvas(props: MapViewProps) {
     projection.nodes.map((node) => node.id).join(","),
     projection.groups.map((group) => `${group.from}>${group.to}`).join(","),
   ].join(":"), [projection.groups, projection.nodes, props.direction, props.map.run.id, structure.frame]);
+  // Web targets share a run and screen IDs, but their card positions and camera belong to different viewports.
+  const { run } = props.map;
+  const webTarget = run.platform === "web" ? run.target?.id : undefined;
+  const historyIdentity = `${run.id}:map:${props.direction}${webTarget ? `:${webTarget}` : ""}`;
   // Screens closest to the start load first; within a layer, in reading order.
   const priorityNodeIds = useMemo(() => layout.nodes
     .map((node, index) => ({ id: node.id, depth: node.data.screen.depth, y: node.position.y, x: node.position.x, index }))
@@ -680,7 +684,7 @@ function ConnectionCanvas(props: MapViewProps) {
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
         layoutIdentity={layoutIdentity}
-        historyIdentity={`${props.map.run.id}:map:${props.direction}`}
+        historyIdentity={historyIdentity}
         preserveViewportOnLayoutChange
         preserveNodePositionsOnLayoutChange={false}
         animateProjectionChanges

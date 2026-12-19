@@ -1,10 +1,10 @@
 import { appearanceLabel, type Appearance } from "../../utils/appearance";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { LoaderCircle, Search } from "lucide-react";
+import { Globe, LoaderCircle, Monitor, Search, Smartphone, Tablet } from "lucide-react";
 import { toast } from "sonner";
 import { ExpoLogo } from "../shared/expo-logo";
-import { Menu } from "../shared/menu";
-import { isPreviewPath, isReportTargetId, previewReportsUrl, targetQuery } from "../../utils/artifact-report";
+import { Menu, type MenuItem } from "../shared/menu";
+import { isPreviewPath, isReportTargetId, isStaticSiteDocument, previewReportsUrl, targetQuery } from "../../utils/artifact-report";
 import { ScreenshotImage } from "../shared/screenshot-image";
 import { artifactUrl } from "../../utils/model";
 import { REPORT_SOURCE } from "../../utils/report-source";
@@ -18,19 +18,45 @@ import type { ExploreMap, MapIndex } from "../../utils/model";
 import type { BuildDiff } from "../../utils/build-diff";
 import type { PullRequestPresentation } from "../../utils/review-model";
 
-export const PLATFORM_NAMES: Record<string, string> = { ios: "iOS", android: "Android" };
+export const PLATFORM_NAMES: Record<string, string> = { ios: "iOS", android: "Android", web: "Web" };
 
-/** What a hosted preview lists of each report it serves; listings from before targets name only the platform. */
+/** The browser window a web target was captured in, read from its id and label: `web-desktop`, "Tablet", … */
+export type WebViewportKind = "mobile" | "tablet" | "desktop" | "web";
+
+export function webViewportKind(target: { id: string; platform: string; label?: string }): WebViewportKind | undefined {
+  if (target.platform !== "web") return undefined;
+  const name = `${target.id} ${target.label ?? ""}`.toLowerCase();
+  if (/\b(mobile|phone|smartphone)\b/.test(name)) return "mobile";
+  if (/\b(tablet|ipad)\b/.test(name)) return "tablet";
+  if (/\b(desktop|laptop|monitor|wide)\b/.test(name)) return "desktop";
+  return "web";
+}
+
+/** A web target's device icon: the switch between Mobile, Tablet and Desktop reads at a glance. */
+export function WebViewportIcon({ kind, className }: { kind: WebViewportKind; className?: string }) {
+  const Icon = kind === "mobile" ? Smartphone : kind === "tablet" ? Tablet : kind === "desktop" ? Monitor : Globe;
+  return <Icon aria-hidden="true" className={className} data-viewport={kind} />;
+}
+
+/** What a hosted preview or static site lists of each report it serves; listings from before targets name only the platform. */
 type SiblingReport = { target: string; changes?: number; device?: string };
 /** One report of the run, as the switch offers it. */
 export type SwitchTarget = { id: string; platform: string; label: string };
+
+const viewportDimensions = /\b\d+\s*[×x]\s*\d+\b/i;
+
+function webMenuLabel(label: string, size?: string) {
+  const dimensions = size?.match(viewportDimensions)?.[0];
+  return dimensions && !viewportDimensions.test(label) ? `${label} (${dimensions})` : label;
+}
 
 /**
  * The same review's report for another target: this page's URL with the target swapped (and the artifact id dropped),
  * open at the same place where the other report has it.
  */
 export function siblingReportUrl(page: URL, target: string): string | undefined {
-  const preview = isPreviewPath(page.pathname);
+  // A static Explore site switches targets in place, as a hosted preview does.
+  const preview = isPreviewPath(page.pathname) || isStaticSiteDocument();
   if (!preview && page.searchParams.get("origin") === "local") return undefined;
   if (!preview && !["repo", "run", "attempt"].every(key => page.searchParams.has(key))) return undefined;
   if (!isReportTargetId(target)) return undefined;
@@ -83,7 +109,7 @@ export function targetSwitch(run: ExploreMap["run"], page: URL): { noun: "device
   return { noun: targets.every(target => target.id === target.platform) ? "platform" : "device", count: targets.length };
 }
 
-/** On a hosted preview, the deployment lists what it serves per target; elsewhere only the targets' names are known. */
+/** A hosted preview or static site lists what it serves per target; elsewhere only the targets' names are known. */
 function useSiblingReports(page: URL | undefined): SiblingReport[] | undefined {
   const [reports, setReports] = useState<SiblingReport[]>();
   const url = page ? previewReportsUrl(page) : undefined;
@@ -177,9 +203,12 @@ export function AppPill(props: AppPillProps) {
   const iconShown = Boolean(appIcon) && failedIcon !== appIcon;
   const platform = props.map.run.platform;
   const environment = props.map.run.environment ?? {};
+  // A web report names its browser and the viewport it captured, as a device report names its OS and model.
+  const viewportSize = environment.viewport ? `${environment.viewport.width}×${environment.viewport.height}` : undefined;
   const device = [
-    environment.osVersion ? `${PLATFORM_NAMES[platform] ?? platform} ${environment.osVersion}` : PLATFORM_NAMES[platform] ?? platform,
+    environment.osVersion ? `${PLATFORM_NAMES[platform] ?? platform} ${environment.osVersion}` : environment.browser ?? PLATFORM_NAMES[platform] ?? platform,
     environment.deviceModel,
+    viewportSize,
   ].filter(Boolean).join(" · ");
   const pullRequest = props.pullRequest;
   const changeCount = props.diff
@@ -195,6 +224,13 @@ export function AppPill(props: AppPillProps) {
   const run = runTargets(props.map.run);
   const currentTarget = run.targets.find(target => target.id === run.current);
   const targetLabel = currentTarget?.label ?? PLATFORM_NAMES[platform] ?? platform;
+  // Keep the full viewport in the menu and accessible name, leaving room for the app in the header.
+  const chipLabel = platform === "web" ? targetLabel.replace(/\s+\(\d+\s*[×x]\s*\d+\)$/i, "") : targetLabel;
+  const targetIcon = (target: SwitchTarget | undefined) => {
+    const kind = target ? webViewportKind(target) : platform === "web" ? "web" : undefined;
+    return kind ? <WebViewportIcon kind={kind} className="collapsed-platform-icon" /> : undefined;
+  };
+  const currentIcon = targetIcon(currentTarget);
 
   // The phone's header is the window's width. When the row cannot fit, it gives way in order: the app's name (left
   // out while the app's own icon names it, or else cut down to its minimum), then the pull request link (Search keeps
@@ -260,7 +296,7 @@ export function AppPill(props: AppPillProps) {
       disposed = true;
       observer.disconnect();
     };
-  }, [targetLabel, appearanceCurrent, pullRequest, phone, iconShown]);
+  }, [chipLabel, appearanceCurrent, pullRequest, phone, iconShown]);
   // Platform-named targets (every report from before targets) switch platforms; named targets switch devices.
   const noun = run.targets.every(target => target.id === target.platform) ? "platform" : "device";
   const siblings = run.targets
@@ -278,19 +314,27 @@ export function AppPill(props: AppPillProps) {
     const shortcut = TARGET_NUMBER_KEYS ? SHORTCUTS.targetByNumber[run.targets.indexOf(target)] : undefined;
     return shortcut ? { shortcut: formatShortcut(shortcut) } : {};
   };
-  const platformItems = siblings.length ? run.targets.flatMap(target => {
-    if (target.id === run.current) return [{ kind: "item" as const, label: target.label, description: device || undefined, checked: true, ...numberHint(target), onSelect: () => setPlatformOpen(false) }];
+  const platformItems = siblings.length ? run.targets.flatMap<MenuItem>(target => {
+    const checked = target.id === run.current;
     const sibling = siblings.find(entry => entry.target.id === target.id);
-    return sibling ? [{
-      kind: "item" as const, label: target.label,
+    if (!checked && !sibling) return [];
+    const report = checked ? siblingReports?.find(entry => entry.target === target.id) : sibling?.report;
+    const changes = report?.changes ?? (checked && props.diff ? changeCount : undefined);
+    const count = changes === undefined ? undefined : `${changes} ${changes === 1 ? "change" : "changes"}`;
+    const web = target.platform === "web";
+    const size = checked ? viewportSize ?? report?.device : report?.device;
+    return [{
+      kind: "item", icon: targetIcon(target), checked, ...numberHint(target),
+      label: web ? webMenuLabel(target.label, size) : target.label,
       description: switching?.target === target.id ? "Downloading…"
-        : [sibling.report?.changes === undefined ? undefined : `${sibling.report.changes} ${sibling.report.changes === 1 ? "change" : "changes"}`, sibling.report?.device]
-          .filter(Boolean).join(" · ") || (target.platform === platform ? "Same review, other device" : "Same review, other platform"),
-      checked: false, ...numberHint(target), onSelect: () => openTarget(target.id),
-    }] : [];
+        : web ? count
+        : checked ? device || undefined
+        : [count, report?.device].filter(Boolean).join(" · ") || (target.platform === platform ? "Same review, other device" : "Same review, other platform"),
+      onSelect: () => checked ? setPlatformOpen(false) : openTarget(target.id),
+    }];
   }) : [];
   // A report whose target is not among the run's (a hand-edited one) still lists itself first, checked.
-  if (siblings.length && !currentTarget) platformItems.unshift({ kind: "item" as const, label: targetLabel, description: device || undefined, checked: true, onSelect: () => setPlatformOpen(false) });
+  if (siblings.length && !currentTarget) platformItems.unshift({ kind: "item" as const, label: targetLabel, ...(currentIcon ? { icon: currentIcon } : {}), description: device || undefined, checked: true, onSelect: () => setPlatformOpen(false) });
 
   // D opens the menu, ⌥1–⌥8 open a target by its place in it, and ` returns to the last target shown (the next one in
   // the menu's order before there is one). The handler reads the current targets from a ref.
@@ -358,7 +402,8 @@ export function AppPill(props: AppPillProps) {
                   aria-label={`${noun === "device" ? "Device" : "Platform"}: ${targetLabel}. Open another ${noun}'s report`}
                   aria-busy={switching ? true : undefined}
                   onClick={() => setPlatformOpen(open => !open)}>
-                  <ChipLabel text={targetLabel} />
+                  {currentIcon}
+                  <ChipLabel text={chipLabel} />
                   {switching
                     ? <LoaderCircle aria-hidden="true" className="collapsed-platform-busy" />
                     : <svg aria-hidden="true" width="8" height="8" viewBox="0 0 8 8"><path d="M1 2.5 4 5.5 7 2.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>}

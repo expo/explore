@@ -47,7 +47,7 @@ type SetupOptions = {
   scope?: string | undefined;
   profile?: string | undefined;
   bundleId?: string | undefined;
-  /** ios (default) or android. */
+  /** ios (default), android, or web. */
   platform?: string | undefined;
   scheme?: string | undefined;
   navigation?: string | undefined;
@@ -71,7 +71,7 @@ type Interaction = {
 /** Source analysis and CI installation live above the config layer; the CLI supplies them. */
 export type SetupServices = {
   analyzeRoutes?: (project: string, config: ExploreConfig) => RouteEntryReport;
-  installWorkflows?: (project: string, secretNames: readonly string[]) => Promise<CiInstallResult>;
+  installWorkflows?: (project: string, secretNames: readonly string[], options?: { force?: boolean; workflowFiles?: readonly string[] }) => Promise<CiInstallResult>;
 };
 
 function object(value: unknown): ObjectValue {
@@ -261,19 +261,32 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
     const info = await lstat(parent);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`${parent} must be a directory, not a symlink.`);
   }
-  const pkg = await readJson(join(project, "package.json"));
+  let pkg: ObjectValue = {};
+  if (await exists(join(project, "package.json"))) pkg = await readJson(join(project, "package.json"));
   const dependencies = { ...object(pkg.devDependencies), ...object(pkg.dependencies) };
-  if (!dependencies.expo) throw new Error("Choose an Expo app directory with --project (for example, --project apps/mobile).");
-  const app = await appConfig(project);
-  if (options.platform !== undefined && options.platform !== "ios" && options.platform !== "android") throw new Error("--platform must be ios or android.");
-  const platform: "ios" | "android" = options.platform === "android" ? "android" : "ios";
-  const hint = platform === "android" ? ANDROID_PROFILE_HINT : SIMULATOR_PROFILE_HINT;
-  const defaultDevice = platform === "android" ? ANDROID_DEVICE_PROFILES[0] : CAPTURE_DEVICE_MODELS[0];
-  if (!await exists(join(project, "eas.json"))) {
-    throw new Error(`No eas.json found. Explore builds the app for the ${platform === "android" ? "Android Emulator" : "iOS Simulator"} with an Expo Build profile. ${hint}`);
+  if (options.platform !== undefined && options.platform !== "ios" && options.platform !== "android" && options.platform !== "web") {
+    throw new Error("--platform must be ios, android, or web.");
   }
-  const profiles = simulatorProfiles(await readJson(join(project, "eas.json")), platform);
-  if (!profiles.length) throw new Error(platform === "android" ? `No Expo Build profile in eas.json builds an Android APK (android.buildType: apk) without developmentClient. ${hint}` : `No Expo Build profile in eas.json has ios.simulator: true. ${hint}`);
+  const hasWebMarker = Boolean(dependencies.next || dependencies["react-router"] || dependencies["react-router-dom"] || dependencies.vite || await exists(join(project, "index.html")));
+  const platform: "ios" | "android" | "web" = options.platform === "web" ? "web"
+    : options.platform === "android" ? "android"
+    : options.platform === "ios" ? "ios"
+    : !dependencies.expo && hasWebMarker ? "web"
+    : "ios";
+  if (platform !== "web" && !dependencies.expo) {
+    throw new Error("Choose an Expo app directory with --project (for example, --project apps/mobile), or pass --platform web for a web project.");
+  }
+  const app = platform === "web" ? (await exists(join(project, "app.json")) ? await appConfig(project) : {}) : await appConfig(project);
+  const hint = platform === "android" ? ANDROID_PROFILE_HINT : SIMULATOR_PROFILE_HINT;
+  const defaultDevice = platform === "web" ? "Web" : platform === "android" ? ANDROID_DEVICE_PROFILES[0] : CAPTURE_DEVICE_MODELS[0];
+  let profiles: string[] = [];
+  if (platform !== "web") {
+    if (!await exists(join(project, "eas.json"))) {
+      throw new Error(`No eas.json found. Explore builds the app for the ${platform === "android" ? "Android Emulator" : "iOS Simulator"} with an Expo Build profile. ${hint}`);
+    }
+    profiles = simulatorProfiles(await readJson(join(project, "eas.json")), platform);
+    if (!profiles.length) throw new Error(platform === "android" ? `No Expo Build profile in eas.json builds an Android APK (android.buildType: apk) without developmentClient. ${hint}` : `No Expo Build profile in eas.json has ios.simulator: true. ${hint}`);
+  }
   if (options.nonInteractive && options.mode === "agent" && (!options.provider || !options.model)) {
     throw new Error("Non-interactive agent setup requires --provider (anthropic or openai) and --model.");
   }
@@ -290,27 +303,48 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
     return ui!.ask(label, fallback, choices);
   };
   try {
-    log(`Expo Explore setup — ${platform === "android" ? "Android" : "iOS"} capture for pull request reviews`);
-    const bundleId = platform === "android"
-      ? await choose("Android package", options.bundleId, string(object(app.android).package))
-      : await choose("iOS bundle identifier", options.bundleId, string(object(app.ios).bundleIdentifier));
-    if (!bundleId) {
-      throw new Error(platform === "android" ? "No Android package found. Set android.package in the app config or pass --bundle-id com.example.app."
-        : "No iOS bundle identifier found. Set ios.bundleIdentifier in the app config or pass --bundle-id com.example.app.");
+    log(`Expo Explore setup — ${platform === "web" ? "Web (Playwright)" : platform === "android" ? "Android" : "iOS"} capture for pull request reviews`);
+    let bundleId = "web.local";
+    let scheme = "";
+    let profile = "web";
+    if (platform !== "web") {
+      bundleId = platform === "android"
+        ? await choose("Android package", options.bundleId, string(object(app.android).package))
+        : await choose("iOS bundle identifier", options.bundleId, string(object(app.ios).bundleIdentifier));
+      if (!bundleId) {
+        throw new Error(platform === "android" ? "No Android package found. Set android.package in the app config or pass --bundle-id com.example.app."
+          : "No iOS bundle identifier found. Set ios.bundleIdentifier in the app config or pass --bundle-id com.example.app.");
+      }
+      const schemes = Array.isArray(app.scheme) ? app.scheme.filter((value): value is string => typeof value === "string") : undefined;
+      scheme = await choose("URL scheme (optional)", options.scheme, schemes?.[0] ?? string(app.scheme), schemes);
+      profile = await choose(platform === "android" ? "Expo Build emulator (APK) profile" : "Expo Build simulator profile", options.profile,
+        // With several, the one named explore, the name the README and the explore-setup skill give it.
+        profiles.length === 1 ? profiles[0]! : profiles.includes("explore") ? "explore" : "", profiles);
+      if (!profiles.includes(profile)) throw new Error(`Choose ${platform === "android" ? "an Android APK" : "a simulator"} profile from eas.json with --profile: ${profiles.join(", ")}.`);
     }
-    const schemes = Array.isArray(app.scheme) ? app.scheme.filter((value): value is string => typeof value === "string") : undefined;
-    const scheme = await choose("URL scheme (optional)", options.scheme, schemes?.[0] ?? string(app.scheme), schemes);
-    const profile = await choose(platform === "android" ? "Expo Build emulator (APK) profile" : "Expo Build simulator profile", options.profile,
-      // With several, the one named explore, the name the README and the explore-setup skill give it.
-      profiles.length === 1 ? profiles[0]! : profiles.includes("explore") ? "explore" : "", profiles);
-    if (!profiles.includes(profile)) throw new Error(`Choose ${platform === "android" ? "an Android APK" : "a simulator"} profile from eas.json with --profile: ${profiles.join(", ")}.`);
-    const inferredProvider = dependencies["expo-router"] ? "expo-router" : dependencies["@react-navigation/native"] ? "react-navigation" : "auto";
-    const provider = await choose("Navigation provider", options.navigation, inferredProvider, ["auto", "expo-router", "react-navigation"]);
+    const inferredProvider = dependencies["expo-router"] ? "expo-router"
+      // Let each revision discover both Next.js routers during an incremental migration.
+      : platform === "web" && dependencies.next ? "auto"
+      : platform === "web" && (dependencies["react-router"] || dependencies["react-router-dom"]) ? "react-router"
+      : dependencies["@react-navigation/native"] ? "react-navigation"
+      : platform === "web" && !Object.keys(pkg).length ? "static-html"
+      : "auto";
+    const providerChoices = platform === "web"
+      ? ["auto", "expo-router", "nextjs-app", "nextjs-pages", "react-router", "react-navigation", "static-html", "web-spa"]
+      : ["auto", "expo-router", "react-navigation"];
+    const provider = await choose("Navigation provider", options.navigation, inferredProvider, providerChoices);
+    const appName = string(app.name) || string(pkg.name);
     const base = (extra: Record<string, unknown> = {}) => validateExploreConfig({
       mode: "deterministic",
-      app: { ...(string(app.name) ? { name: app.name } : {}), platform, bundleId, easProfile: profile, ...(scheme ? { scheme } : {}) },
-      navigation: { provider }, device: { name: options.device ?? defaultDevice }, exploration: { scope: options.scope ?? "changes" },
-      capture: { maxMinutes: 30, maxActions: 500 }, ...extra,
+      app: platform === "web"
+        ? { ...(appName ? { name: appName } : {}), platform }
+        : { ...(string(app.name) ? { name: app.name } : {}), platform, bundleId, easProfile: profile, ...(scheme ? { scheme } : {}) },
+      navigation: { provider },
+      ...(platform === "web" ? {} : { device: { name: options.device ?? defaultDevice } }),
+      exploration: { scope: options.scope ?? "changes" },
+      capture: { maxMinutes: 30, maxActions: 500 },
+      ...(platform === "web" ? { web: { baselineCache: false }, report: { preview: { hosting: "github-pages" } } } : {}),
+      ...extra,
     });
 
     let routes: RouteEntryReport | undefined;
@@ -337,7 +371,8 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
     let mode = await choose("Capture mode", options.mode, "deterministic", ["deterministic", "agent"]);
     if (mode !== "deterministic" && mode !== "agent") throw new Error("Choose deterministic or agent for the capture mode.");
     log("Device suggestions are not a live catalog. You can type another name; availability is checked during capture.");
-    const device = platform === "android" ? await choose("Capture device (AVD hardware profile)", options.device, defaultDevice, [...ANDROID_DEVICE_PROFILES])
+    const device = platform === "web" ? defaultDevice
+      : platform === "android" ? await choose("Capture device (AVD hardware profile)", options.device, defaultDevice, [...ANDROID_DEVICE_PROFILES])
       : await choose("Capture device", options.device, CAPTURE_DEVICE_MODELS[0], [...CAPTURE_DEVICE_MODELS]);
     log("changes: affected routes and navigation context; all: the full screen inventory.");
     const scope = await choose("Capture scope", options.scope, "changes", ["changes", "all"]);
@@ -390,9 +425,14 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
 
     const config = validateExploreConfig({
       mode,
-      app: { ...(string(app.name) ? { name: app.name } : {}), platform, bundleId, easProfile: profile, ...(scheme ? { scheme } : {}) },
-      navigation: { provider }, device: { name: device }, exploration: { scope },
+      app: platform === "web"
+        ? { ...(appName ? { name: appName } : {}), platform }
+        : { ...(string(app.name) ? { name: app.name } : {}), platform, bundleId, easProfile: profile, ...(scheme ? { scheme } : {}) },
+      navigation: { provider },
+      ...(platform === "web" ? {} : { device: { name: device } }),
+      exploration: { scope },
       capture: { maxMinutes: 30, maxActions: 500 },
+      ...(platform === "web" ? { web: { baselineCache: false }, report: { preview: { hosting: "github-pages" } } } : {}),
       ...(Object.keys(parameters).length ? { parameters } : {}),
       ...(agent ? { agent } : {}),
     });
@@ -413,7 +453,10 @@ export async function runExploreSetup(options: SetupOptions = {}, interaction?: 
       const install = options.workflows ?? (options.nonInteractive ? false
         : /^(y|yes)$/i.test((await ui!.ask("Install the GitHub workflows now? (yes/no)", "yes")).trim()));
       if (install) {
-        try { workflows = await services.installWorkflows(project, secretNames); }
+        try {
+          workflows = await services.installWorkflows(project, secretNames,
+            platform === "web" ? { workflowFiles: ["explore-web-review.yml"] } : undefined);
+        }
         catch (error) { log(`CI files were not installed: ${(error as Error).message}`); }
       }
     }
@@ -444,8 +487,12 @@ export function setupNextSteps(config: ExploreConfig, state: { workflows: boolea
   if (state.unresolvedParameters.length) steps.push(`Or add real values under parameters in ${DEFAULT_EXPLORE_CONFIG_PATH} for: ${state.unresolvedParameters.join(", ")}.`);
   if (!state.workflows) steps.push("Install the CI files: expo-explore setup --workflows");
   steps.push("Commit .expo-explore and .github, then merge them into the default branch (pull request reviews run the default branch's workflow).");
-  steps.push(`gh secret set EXPO_TOKEN   (create the token at ${EXPO_TOKENS_URL})`
-    + (config.report?.preview ? `\nHosted previews deploy with the same token: it must be allowed to create projects in the app's Expo account, so use a robot user's token (expo.dev account settings, Access tokens) rather than a personal one; see ${PREVIEW_DOCS_URL}` : ""));
+  if (config.app.platform === "web") {
+    steps.push("Enable GitHub Pages from the gh-pages branch in repository Settings → Pages so PR comments link directly to the static Explore Viewer.");
+  } else {
+    steps.push(`gh secret set EXPO_TOKEN   (create the token at ${EXPO_TOKENS_URL})`
+      + (config.report?.preview ? `\nHosted previews deploy with the same token: it must be allowed to create projects in the app's Expo account, so use a robot user's token (expo.dev account settings, Access tokens) rather than a personal one; see ${PREVIEW_DOCS_URL}` : ""));
+  }
   if (config.mode === "agent" && config.agent) {
     const links = AGENT_PROVIDERS[config.agent.provider];
     steps.push(`gh secret set ${links.secret}   (create the key at ${links.keys}; agent capture is billed to this account)`
@@ -453,6 +500,8 @@ export function setupNextSteps(config: ExploreConfig, state: { workflows: boolea
   }
   for (const name of state.secretNames) steps.push(`gh secret set ${name}   (app-test input referenced as {{secret:${name}}})`);
   steps.push(`expo-explore doctor${config.mode === "agent" ? " --check-model" : ""}   (checks all of the above and names what is left)`);
-  steps.push("Run Expo Explore baseline from the repository's Actions tab, then open a pull request.");
+  steps.push(config.app.platform === "web"
+    ? "Open a pull request to capture responsive screenshots (mobile, tablet, desktop) and publish the Explore Viewer link."
+    : "Run Expo Explore baseline from the repository's Actions tab, then open a pull request.");
   return steps;
 }

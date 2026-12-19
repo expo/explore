@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Static Pricing</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <nav aria-label="Primary">
+      <a href="/index.html" data-testid="nav-home">Home</a>
+      <a href="/pricing.html" data-testid="nav-pricing">Pricing</a>
+      <a href="/docs/index.html" data-testid="nav-docs">Docs</a>
+    </nav>
+    <main>
+      <section class="hero">
+        <h1>Pricing</h1>
+        <p>Simple plans for every team.</p>
+      </section>
+      <section class="grid">
+        <article class="card" data-testid="plan-starter"><h2>Starter</h2><p class="price">$0</p><span class="badge" data-testid="price-badge">Free forever</span></article>
+        <article class="card" data-testid="plan-team"><h2>Team</h2><p class="price">$20</p><span class="badge">Per seat</span></article>
+        <article class="card" data-testid="plan-enterprise"><h2>Enterprise</h2><p class="price">Custom</p><span class="badge">Contact us</span></article>
+      </section>
+      <p><button class="button" type="button" data-testid="primary-cta">Start trial</button></p>
+    </main>
+    <footer>Static fixture &middot; <span data-testid="footer-year"></span></footer>
+  </body>
+</html>

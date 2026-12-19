@@ -1001,6 +1001,7 @@ const ViewerApp = memo(function ViewerApp({ reportKey }: { reportKey: number }) 
       canvasViewTransitionRef.current = undefined;
       delete document.documentElement.dataset.canvasTransitionDirection;
     };
+    void transition.ready.catch(() => {});
     void transition.finished.then(clearTransition, clearTransition);
   }, [applyCanvasPanelDefaults, commitCanvasSelection]);
 
@@ -1399,6 +1400,14 @@ const ViewerApp = memo(function ViewerApp({ reportKey }: { reportKey: number }) 
   const canvasViewportIdentity = initialCanvasViewport
     ? `${cameraEntry?.id ?? "cache"}:${activeCameraKey}:${cameraRestoreRevision}`
     : undefined;
+
+  // Screenshot frames follow the report's platform: a web report's browser captures get a window's corners, not a phone's.
+  const reportPlatform = map?.run.platform;
+  useEffect(() => {
+    if (reportPlatform) document.documentElement.dataset.reportPlatform = reportPlatform;
+    else delete document.documentElement.dataset.reportPlatform;
+    return () => { delete document.documentElement.dataset.reportPlatform; };
+  }, [reportPlatform]);
 
   // The address bar always shows the route in its current form — "/" becomes "/map", a legacy
   // hash becomes a path, an id gains its expo-router route once the map says what it is — and

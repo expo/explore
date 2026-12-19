@@ -179,10 +179,21 @@ export function localInstallCommand(manager: PackageManager, directory: string):
 }
 
 /** Install from the app directory: the lockfile is the nearest one at or above it, as `setup` finds it for CI. */
-export async function installDependencies(project: string, logFile: string, environment: NodeJS.ProcessEnv): Promise<void> {
+export async function installDependencies(project: string, logFile: string, environment: NodeJS.ProcessEnv, options: { allowMissingLockfile?: boolean } = {}): Promise<void> {
   const layout = await ciLayout(project);
-  if (!layout.manager) throw new CiError({ code: "LOCAL_REVIEW_LOCKFILE_MISSING", stage: "preflight", message: "The app has no lockfile at this commit.",
-    nextAction: "Commit the app's lockfile, then rerun." });
+  if (!layout.manager) {
+    if (options.allowMissingLockfile) {
+      if (!await exists(join(project, "package.json"))) return;
+      const command = `npm install --no-package-lock --ignore-scripts --no-audit --no-fund --prefix "${layout.installDir}"`;
+      const result = spawnSync("sh", ["-c", command], { cwd: layout.root, env: appEnvironment(environment), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      await writeFile(logFile, `$ ${command}\n${result.stdout ?? ""}${result.stderr ?? ""}`);
+      if (result.status !== 0) throw new CiError({ code: "LOCAL_REVIEW_INSTALL_FAILED", stage: "preflight", message: `Installing the app's dependencies failed: ${command}`,
+        nextAction: `Read ${logFile} and check package.json at that commit.` });
+      return;
+    }
+    throw new CiError({ code: "LOCAL_REVIEW_LOCKFILE_MISSING", stage: "preflight", message: "The app has no lockfile at this commit.",
+      nextAction: "Commit the app's lockfile, then rerun." });
+  }
   const command = localInstallCommand(layout.manager, layout.installDir);
   const result = spawnSync("sh", ["-c", command], { cwd: layout.root, env: appEnvironment(environment), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   await writeFile(logFile, `$ ${command}\n${result.stdout ?? ""}${result.stderr ?? ""}`);
@@ -300,7 +311,7 @@ function sessionStateFiles(output: string): string[] {
 export async function pruneTargetOutput(output: string): Promise<void> {
   const sessions = new Set(sessionStateFiles(output));
   for (const entry of await readdir(output)) {
-    if (entry !== "report" && entry !== "report.zip" && !sessions.has(entry)) await rm(join(output, entry), { recursive: true, force: true });
+    if (entry !== "report" && entry !== "report.zip" && entry !== "reports" && !sessions.has(entry)) await rm(join(output, entry), { recursive: true, force: true });
   }
 }
 
@@ -459,9 +470,10 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
     const platforms = configPlatforms(rawConfig).filter(platform => targets.some(target => target.platform === platform));
     const repository = repositoryName(root, rawConfig);
 
-    // Credentials: tokens and keys when set, otherwise your own logins.
+    // Credentials: tokens and keys when set, otherwise your own logins (not needed for web-only runs).
+    const hasMobileTarget = targets.some(target => target.platform !== "web");
     const useLocalEasSession = !environment.EXPO_TOKEN?.trim();
-    if (useLocalEasSession && !options.runner) {
+    if (hasMobileTarget && useLocalEasSession && !options.runner) {
       const whoami = spawnSync(packageBin("eas-cli", "eas"), ["whoami"], { cwd: projects.head, env: environment, encoding: "utf8", timeout: 60_000 });
       if (whoami.status !== 0) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight", message: "You are not logged in to Expo Services.",
         nextAction: "Run eas login (or set EXPO_TOKEN), then rerun." });
@@ -473,10 +485,10 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
     let installed: Promise<void> | undefined;
     const install = options.install ?? (async (project: string, side: "base" | "head") => {
       progress(`installing the ${side} commit's dependencies`);
-      await installDependencies(project, join(work, `install-${side}.log`), environment);
+      await installDependencies(project, join(work, `install-${side}.log`), environment, { allowMissingLockfile: !hasMobileTarget });
     });
     // The targets run at once, as CI runs them in parallel jobs: each on its own simulators, with its own output.
-    const captureTarget = async (target: RunTarget): Promise<LocalReviewReport> => {
+    const captureTarget = async (target: RunTarget): Promise<LocalReviewReport[]> => {
       const config = withRunOverrides(resolveTargetConfig(rawConfig, { target: target.id }), { scope: options.scope, expiresIn: options.expiresIn, controller: options.controller, simulator: options.simulator, repack: options.repack });
       const platform = target.platform;
       const output = join(work, target.id); await mkdir(output);
@@ -525,6 +537,29 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
           }
         },
         postComment: async () => {} });
+      if (result.targetResults && result.targetResults.length > 0) {
+        const multiReports: LocalReviewReport[] = [];
+        for (const item of result.targetResults) {
+          const directory = join(output, "reports", item.target.id);
+          await exportCiReport({ inputPath: item.inputPath, outputPath: directory });
+          const zip = join(output, "reports", `${item.target.id}.zip`);
+          await writeFile(zip, await zipReportDirectory(directory));
+          const input = await readCiReportInput(item.inputPath);
+          const changes = reviewChangeCount(input.commentState);
+          const device = reviewDevice(input.commentState) ?? input.publicReview.runtime.device;
+          multiReports.push({
+            platform,
+            target: item.target,
+            directory,
+            zip,
+            ...(changes === undefined ? {} : { changes }),
+            ...(device ? { device } : {}),
+          });
+        }
+        await pruneTargetOutput(output);
+        abort.signal.throwIfAborted();
+        return multiReports;
+      }
       const directory = join(output, "report");
       await exportCiReport({ inputPath: result.inputPath, outputPath: directory });
       const zip = join(output, "report.zip");
@@ -539,7 +574,7 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
       }
       await pruneTargetOutput(output);
       abort.signal.throwIfAborted();
-      return report;
+      return [report];
     };
     // Every target finishes or fails on its own, so each stops the simulators it started; then the first failure is the review's.
     // Whatever an earlier review stopped hard left running on this machine (simulators, emulators, daemons,
@@ -560,7 +595,7 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
       target => captureTarget(target).catch(async (error: unknown) => { await releaseBuilds(target, error).catch(() => undefined); throw error; }));
     // One target that fails costs that target's report, not the others': they are kept, and the failure is named.
     // Only an interrupted review, or one where every target failed, fails as a whole.
-    const reports = settled.flatMap(outcome => outcome.status === "fulfilled" ? [outcome.value] : []);
+    const reports = settled.flatMap(outcome => outcome.status === "fulfilled" ? outcome.value : []);
     const failed = settled.flatMap((outcome, index) => outcome.status === "rejected" ? [{ target: targets[index]!, reason: outcome.reason as unknown }] : []);
     abort.signal.throwIfAborted();
     if (!reports.length && failed.length) throw failed[0]!.reason;

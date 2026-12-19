@@ -13,11 +13,12 @@
   --compare-top-end: 56px;
   --compare-split-gap: 24px;
   --compare-available-height: calc(100dvh - (var(--compare-top-end) + var(--compare-bar-end) + 2 * var(--compare-gap) + 28px) * var(--ui-scale));
-  /* Split's two frames fit the height and the width. Flip and Swipe keep the same height, so a
-     frame does not jump when the mode changes. */
+  /* The width the screenshots share: Split halves it between its two frames, Flip and Swipe give it to one. */
+  --compare-pane-width: calc(100vw - 96px);
+  /* Split's two frames fit the height and the width. */
   --compare-frame-height: min(
     var(--compare-available-height),
-    calc((100vw - 96px - var(--compare-split-gap)) / 2 / var(--compare-aspect))
+    calc((var(--compare-pane-width) - var(--compare-split-gap)) / 2 / var(--compare-aspect))
   );
   position: absolute;
   inset: 0;
@@ -277,6 +278,12 @@
   gap: 48px;
 }
 .compare-section .compare-stage { max-width: 100%; gap: var(--compare-split-gap); }
+/* Flip and Swipe show one frame, so it takes the whole width: a portrait phone screenshot is held by the height and
+   keeps Split's size, while a wide one (a desktop browser's 16:10) is not cut to half the window. */
+.compare-section .compare-stage.mode-flip,
+.compare-section .compare-stage.mode-swipe {
+  --compare-frame-height: min(var(--compare-available-height), calc(var(--compare-pane-width) / var(--compare-aspect)));
+}
 .compare-side {
   display: flex;
   margin: 0;
@@ -337,6 +344,10 @@
   width: 100%;
   height: 100%;
   object-fit: contain;
+}
+:root[data-report-platform="web"] .compare-stage :is(.compare-frame, .compare-flip-layer, .visual-swipe) > img {
+  object-fit: contain;
+  object-position: top center;
 }
 .compare-flip-frame { cursor: pointer; }
 /* Flip's two sides fill the frame, one over the other; the frame takes its size from its aspect ratio, not from them.

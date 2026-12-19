@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Transactions · Ledger</title>
+  <link rel="stylesheet" href="ledger.css">
+  <script src="ledger.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><h1>Transactions</h1></header>
+    <section>
+      <div class="filters">
+        <label><i data-icon="search"></i><input type="search" placeholder="Search merchants" aria-label="Search merchants"></label>
+        <select id="account" aria-label="Account">
+          <option value="">All accounts</option>
+          <option>Checking</option>
+          <option>Savings</option>
+          <option>Credit card</option>
+        </select>
+        <select id="days" aria-label="Reporting period">
+          <option value="90">Last 90 days</option>
+          <option value="30">Last 30 days</option>
+          <option value="7">Last 7 days</option>
+        </select>
+      </div>
+      <div id="entries" aria-live="polite"></div>
+    </section>
+  </main>
+</body>
+</html>

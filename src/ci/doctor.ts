@@ -18,7 +18,7 @@ import { captureCompatibility } from "../capture/observer.js";
 import { assertCaptureEasProfile, assertSimulatorAvailable, repackProfileFrom, unreproducibleEasVariables } from "../capture/eas-build.js";
 import { createCiAgentSession } from "../capture/agent/session.js";
 import { readRouteEntry, type RouteEntry, type RouteEntryReport } from "./route-entry.js";
-import { LEGACY_VENDOR_DIRECTORY, OPTIONAL_WORKFLOW_FILES, WORKFLOW_FILES, ciLayout, renderWorkflow, workflowIssues, workflowTemplateDrift, workflowVersion } from "./workflow-install.js";
+import { LEGACY_VENDOR_DIRECTORY, OPTIONAL_WORKFLOW_FILES, WEB_WORKFLOW_FILES, WORKFLOW_FILES, ciLayout, renderWorkflow, workflowIssues, workflowTemplateDrift, workflowVersion } from "./workflow-install.js";
 import { EXPLORE_VERSION, TOOL_ROOT, packageBin } from "../shared/package-paths.js";
 import type { Progress } from "../shared/progress.js";
 
@@ -259,6 +259,7 @@ async function easChecks(project: string, config: ExploreConfig, run: DoctorRun,
   const checkedEnvironments = new Set<string>();
   for (const target of resolvedTargets(config)) {
     const { platform, easProfile, bundleId } = target.app;
+    if (platform === "web") continue;
     const resolved = run(eas, ["config", "--platform", platform, "--profile", easProfile, "--json", "--non-interactive"], project);
     if (resolved.status !== 0) {
       checks.push({ step: 2, id: "eas-profile", status: "fail", code: "EAS_CONFIG_FAILED", message: `eas config failed for profile ${easProfile} (${platform}): ${lastLine(resolved.stderr || resolved.stdout)}`,
@@ -307,7 +308,7 @@ async function easChecks(project: string, config: ExploreConfig, run: DoctorRun,
 }
 
 /** `named`: the config names its own targets, so only a workflow with a target matrix captures each one. */
-async function ciFileChecks(project: string, secretNames: readonly string[], run: DoctorRun, online: boolean, platformCount = 1, named = false): Promise<{ checks: DoctorCheck[]; root?: string }> {
+async function ciFileChecks(project: string, secretNames: readonly string[], run: DoctorRun, online: boolean, platformCount = 1, named = false, workflowFiles: readonly string[] = WORKFLOW_FILES): Promise<{ checks: DoctorCheck[]; root?: string }> {
   let layout: Awaited<ReturnType<typeof ciLayout>>;
   try { layout = await ciLayout(project); }
   catch (error) { return { checks: [fromError(6, "repository", error, { code: "NOT_A_GIT_REPOSITORY", nextAction: "Put the app in a Git repository, commit it, and rerun doctor." })] }; }
@@ -316,7 +317,7 @@ async function ciFileChecks(project: string, secretNames: readonly string[], run
   if (await exists(join(layout.root, LEGACY_VENDOR_DIRECTORY))) checks.push({ step: 6, id: "tools-snapshot", status: "warn", code: "TOOLS_SNAPSHOT_UNUSED",
     message: `${LEGACY_VENDOR_DIRECTORY} is no longer used. CI installs @expo/explore from npm.`,
     nextAction: `Delete ${LEGACY_VENDOR_DIRECTORY} and the EXPLORE_TOOLS_COMMIT repository variable.` });
-  for (const name of WORKFLOW_FILES) {
+  for (const name of workflowFiles) {
     const file = `.github/workflows/${name}`;
     const path = join(layout.root, file);
     if (!await exists(path)) {
@@ -357,8 +358,9 @@ async function ciFileChecks(project: string, secretNames: readonly string[], run
   return { checks, root: layout.root };
 }
 
-function githubChecks(root: string, config: ExploreConfig, secretNames: readonly string[], run: DoctorRun): DoctorCheck[] {
-  const required = ["EXPO_TOKEN", ...(config.mode === "agent" && config.agent ? [PROVIDERS[config.agent.provider].secret] : []), ...secretNames];
+function githubChecks(root: string, config: ExploreConfig, secretNames: readonly string[], run: DoctorRun, webOnly = false): DoctorCheck[] {
+  const workflowFiles = webOnly ? WEB_WORKFLOW_FILES : WORKFLOW_FILES;
+  const required = [...(webOnly ? [] : ["EXPO_TOKEN"]), ...(config.mode === "agent" && config.agent ? [PROVIDERS[config.agent.provider].secret] : []), ...secretNames];
   const repository = run("gh", ["repo", "view", "--json", "nameWithOwner,defaultBranchRef"], root);
   let repo: string; let branch: string;
   try {
@@ -381,7 +383,7 @@ function githubChecks(root: string, config: ExploreConfig, secretNames: readonly
     const result = run("gh", ["api", `repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, "--jq", ".content"], root);
     return result.status === 0 ? Buffer.from(result.stdout.replace(/\\n|\s/g, ""), "base64").toString("utf8") : undefined;
   };
-  const stale = WORKFLOW_FILES.flatMap(name => {
+  const stale = workflowFiles.flatMap(name => {
     const path = `.github/workflows/${name}`;
     const published = remote(path, branch);
     let local: string | undefined;
@@ -394,26 +396,30 @@ function githubChecks(root: string, config: ExploreConfig, secretNames: readonly
       message: `${branch} does not have this checkout's workflows: ${stale.join(", ")}. Pull request reviews run the default branch's workflow.`,
       nextAction: `Commit the Explore files and merge them into ${branch}.` }
     : { step: 7, id: "default-branch", status: "pass", message: `${branch} has the same workflows as this checkout.` });
-  const secrets = run("gh", ["secret", "list", "--json", "name", "-R", repo], root);
-  try {
-    if (secrets.status !== 0) throw new Error("list");
-    const present = new Set((JSON.parse(secrets.stdout) as Array<{ name: string }>).map(secret => secret.name));
-    const missing = required.filter(name => !present.has(name));
-    checks.push(missing.length
-      ? { step: 7, id: "secrets", status: "fail", code: missing.includes("EXPO_TOKEN") ? "EXPO_TOKEN_MISSING"
-        : config.agent && missing.includes(PROVIDERS[config.agent.provider].secret) ? "AGENT_API_KEY_MISSING" : "EXPLORATION_SECRET_MISSING",
-        message: `Repository secrets are missing: ${missing.join(", ")}.`,
-        nextAction: [
-          ...missing.map(name => `gh secret set ${name} -R ${repo}`
-            + (name === "EXPO_TOKEN" ? `   # create the token at ${TOKENS}` : "")
-            + (config.agent && name === PROVIDERS[config.agent.provider].secret ? `   # create the key at ${PROVIDERS[config.agent.provider].keys}` : "")),
-          "An organization secret also works if this repository can read it; this check sees repository secrets only.",
-        ].join("\n") }
-      : { step: 7, id: "secrets", status: "pass", message: `Repository secrets are set: ${required.join(", ")}.` });
-  } catch {
-    checks.push({ step: 7, id: "secrets", status: "skip", message: "Could not list repository secrets (repository admin access is needed).",
-      nextAction: `Check these secrets in GitHub → Settings → Secrets and variables → Actions: ${required.join(", ")}.` });
-  }
+    if (!required.length) {
+      checks.push({ step: 7, id: "secrets", status: "pass", message: "No extra repository secrets required (GitHub's automatic GITHUB_TOKEN is used)." });
+    } else {
+      const secrets = run("gh", ["secret", "list", "--json", "name", "-R", repo], root);
+      try {
+        if (secrets.status !== 0) throw new Error("list");
+        const present = new Set((JSON.parse(secrets.stdout) as Array<{ name: string }>).map(secret => secret.name));
+        const missing = required.filter(name => !present.has(name));
+        checks.push(missing.length
+          ? { step: 7, id: "secrets", status: "fail", code: missing.includes("EXPO_TOKEN") ? "EXPO_TOKEN_MISSING"
+            : config.agent && missing.includes(PROVIDERS[config.agent.provider].secret) ? "AGENT_API_KEY_MISSING" : "EXPLORATION_SECRET_MISSING",
+            message: `Repository secrets are missing: ${missing.join(", ")}.`,
+            nextAction: [
+              ...missing.map(name => `gh secret set ${name} -R ${repo}`
+                + (name === "EXPO_TOKEN" ? `   # create the token at ${TOKENS}` : "")
+                + (config.agent && name === PROVIDERS[config.agent.provider].secret ? `   # create the key at ${PROVIDERS[config.agent.provider].keys}` : "")),
+              "An organization secret also works if this repository can read it; this check sees repository secrets only.",
+            ].join("\n") }
+          : { step: 7, id: "secrets", status: "pass", message: `Repository secrets are set: ${required.join(", ")}.` });
+      } catch {
+        checks.push({ step: 7, id: "secrets", status: "skip", message: "Could not list repository secrets (repository admin access is needed).",
+          nextAction: `Check these secrets in GitHub → Settings → Secrets and variables → Actions: ${required.join(", ")}.` });
+      }
+    }
   return checks;
 }
 
@@ -435,12 +441,18 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
     const pkg = JSON.parse(await readFile(join(project, "package.json"), "utf8")) as Record<string, Record<string, unknown>>;
     dependencies = { ...pkg.devDependencies, ...pkg.dependencies };
   } catch { /* Reported below as a missing Expo app. */ }
-  if (!dependencies.expo) {
+  const hasConfig = await exists(join(project, DEFAULT_EXPLORE_CONFIG_PATH));
+  let preloadedConfig: ExploreConfig | undefined;
+  if (hasConfig) {
+    try { preloadedConfig = await readExploreConfig(project); } catch { /* Validated and reported below. */ }
+  }
+  const hasWebTarget = preloadedConfig ? configTargets(preloadedConfig).some(target => target.platform === "web") : false;
+  if (!dependencies.expo && !hasWebTarget) {
     checks.push({ step: 2, id: "app", status: "fail", code: "APP_NOT_EXPO", message: `${project} is not an Expo app directory.`,
-      nextAction: "Run doctor from the Expo app directory, or pass --project apps/mobile." });
+      nextAction: "Run doctor from the Expo app directory, pass --project apps/mobile, or configure platform: web in .expo-explore/config.yaml." });
     return { ok: false, mode: null, checks };
   }
-  if (!await exists(join(project, DEFAULT_EXPLORE_CONFIG_PATH))) {
+  if (!hasConfig) {
     checks.push({ step: 1, id: "eas", status: "skip", message: options.online === false
       ? "Expo Services login, project, simulator access and build profile were not checked (--offline)."
       : "Expo Services login, project, simulator access and build profile are checked once a config exists." });
@@ -484,27 +496,34 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
         message: "ffmpeg is not installed on this machine, so the splash screen can only be observed from screenshots; on Android it usually finishes before the first one.",
         nextAction: "Install ffmpeg on the capture runner (the generated workflows do; rerun `expo-explore setup --workflows` if yours predate 0.15.2), or set capture.launch: off." });
   }
-  try {
-    const eas = JSON.parse(await readFile(join(project, "eas.json"), "utf8")) as Record<string, unknown>;
-    for (const target of resolvedTargets(config)) {
-      const { platform, easProfile } = target.app;
-      const requirement = platform === "ios" ? "ios.simulator: true" : "android.buildType: apk";
-      if (!simulatorProfiles(eas, platform).includes(easProfile)) throw new CiError({ code: platform === "ios" ? "EAS_PROFILE_NOT_SIMULATOR" : "EAS_PROFILE_NOT_APK", stage: "preflight",
-        message: `eas.json profile ${easProfile} is missing or does not set ${requirement}.`,
-        nextAction: `Add build.${easProfile}.${requirement} to eas.json (keep the other profiles).` });
-      checks.push({ step: 2, id: "eas-json", status: "pass", message: platform === "ios"
-        ? `eas.json profile ${easProfile} builds for the iOS Simulator.` : `eas.json profile ${easProfile} builds an Android APK.` });
+  const allTargets = configTargets(config);
+  const webOnly = allTargets.every(target => target.platform === "web");
+  if (!webOnly) {
+    try {
+      const eas = JSON.parse(await readFile(join(project, "eas.json"), "utf8")) as Record<string, unknown>;
+      for (const target of resolvedTargets(config)) {
+        const { platform, easProfile } = target.app;
+        if (platform === "web") continue;
+        const requirement = platform === "ios" ? "ios.simulator: true" : "android.buildType: apk";
+        if (!simulatorProfiles(eas, platform).includes(easProfile)) throw new CiError({ code: platform === "ios" ? "EAS_PROFILE_NOT_SIMULATOR" : "EAS_PROFILE_NOT_APK", stage: "preflight",
+          message: `eas.json profile ${easProfile} is missing or does not set ${requirement}.`,
+          nextAction: `Add build.${easProfile}.${requirement} to eas.json (keep the other profiles).` });
+        checks.push({ step: 2, id: "eas-json", status: "pass", message: platform === "ios"
+          ? `eas.json profile ${easProfile} builds for the iOS Simulator.` : `eas.json profile ${easProfile} builds an Android APK.` });
+      }
+    } catch (error) {
+      checks.push(fromError(2, "eas-json", error, { code: "EAS_PROFILE_NOT_SIMULATOR", nextAction: config.app.platform === "android"
+        ? "Add an eas.json profile with android.buildType: apk and set app.easProfile to it."
+        : "Add an eas.json profile with ios.simulator: true and set app.easProfile to it." }));
     }
-  } catch (error) {
-    checks.push(fromError(2, "eas-json", error, { code: "EAS_PROFILE_NOT_SIMULATOR", nextAction: config.app.platform === "android"
-      ? "Add an eas.json profile with android.buildType: apk and set app.easProfile to it."
-      : "Add an eas.json profile with ios.simulator: true and set app.easProfile to it." }));
+    checks.push(config.app.scheme
+      ? { step: 2, id: "scheme", status: "pass", message: `App links use the scheme ${config.app.scheme}://.` }
+      : { step: 2, id: "scheme", status: config.mode === "deterministic" ? "fail" : "warn", code: "APP_SCHEME_MISSING",
+        message: "config.yaml has no app.scheme, so capture cannot open screens by app link.",
+        nextAction: "Add a scheme to the Expo config (expo.scheme) and set app.scheme in config.yaml to it." });
+  } else {
+    checks.push({ step: 2, id: "web-runtime", status: "pass", message: `Web capture uses headless Playwright (${config.web?.browser ?? "chromium"}) across configured viewports — no Expo Build or simulator required.` });
   }
-  checks.push(config.app.scheme
-    ? { step: 2, id: "scheme", status: "pass", message: `App links use the scheme ${config.app.scheme}://.` }
-    : { step: 2, id: "scheme", status: config.mode === "deterministic" ? "fail" : "warn", code: "APP_SCHEME_MISSING",
-      message: "config.yaml has no app.scheme, so capture cannot open screens by app link.",
-      nextAction: "Add a scheme to the Expo config (expo.scheme) and set app.scheme in config.yaml to it." });
   let routes: RouteEntryReport | undefined;
   try {
     routes = readRouteEntry(project, config);
@@ -512,15 +531,19 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
   } catch (error) {
     checks.push(fromError(5, "routes", error, { code: "SOURCE_ANALYSIS_FAILED", nextAction: "Commit the app source and check navigation.provider and navigation.entry." }));
   }
-  const provider = routes?.provider ?? (config.navigation.provider === "auto" ? (dependencies["expo-router"] ? "expo-router" : "react-navigation") : config.navigation.provider);
-  try {
-    const compatibility = await captureCompatibility(project, provider);
-    checks.push({ step: 2, id: "compatibility", status: "pass", message: `Expo ${compatibility.expoVersion} with ${provider} ${compatibility.navigationVersion} supports capture.` });
-  } catch (error) {
-    const missing = (error as NodeJS.ErrnoException).code === "MODULE_NOT_FOUND";
-    checks.push({ step: 2, id: "compatibility", status: "fail", code: missing ? "APP_DEPENDENCIES_MISSING" : "CAPTURE_OBSERVER_UNSUPPORTED",
-      message: missing ? "The app's dependencies are not installed, so capture compatibility cannot be checked." : (error as Error).message,
-      nextAction: missing ? "Install the app dependencies from its lockfile, then rerun doctor." : "Use Expo SDK 57 or newer, with Expo Router 57 or newer or React Navigation 6 or newer." });
+  if (!webOnly) {
+    const provider = routes?.provider ?? (config.navigation.provider === "auto" ? (dependencies["expo-router"] ? "expo-router" : "react-navigation") : config.navigation.provider);
+    if (provider === "expo-router" || provider === "react-navigation") {
+      try {
+        const compatibility = await captureCompatibility(project, provider);
+        checks.push({ step: 2, id: "compatibility", status: "pass", message: `Expo ${compatibility.expoVersion} with ${provider} ${compatibility.navigationVersion} supports capture.` });
+      } catch (error) {
+        const missing = (error as NodeJS.ErrnoException).code === "MODULE_NOT_FOUND";
+        checks.push({ step: 2, id: "compatibility", status: "fail", code: missing ? "APP_DEPENDENCIES_MISSING" : "CAPTURE_OBSERVER_UNSUPPORTED",
+          message: missing ? "The app's dependencies are not installed, so capture compatibility cannot be checked." : (error as Error).message,
+          nextAction: missing ? "Install the app dependencies from its lockfile, then rerun doctor." : "Use Expo SDK 57 or newer, with Expo Router 57 or newer or React Navigation 6 or newer." });
+      }
+    }
   }
   let instructions: string | undefined;
   if (config.mode === "agent" && config.agent) {
@@ -548,20 +571,23 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorReport> {
       }
     }
   }
+  const workflowFiles = webOnly ? WEB_WORKFLOW_FILES : WORKFLOW_FILES;
   const secretNames = referencedSecretNames(config, instructions);
-  const files = await ciFileChecks(project, secretNames, run, options.online !== false, configTargets(config).length, !!config.targets);
+  const files = await ciFileChecks(project, secretNames, run, options.online !== false, allTargets.length, !!config.targets, workflowFiles);
   checks.push(...files.checks);
   if (files.root) {
     const pending = run("git", ["status", "--porcelain", "--untracked-files=all", "--", DEFAULT_EXPLORE_CONFIG_PATH, ...(config.agent?.instructions ? [config.agent.instructions] : [])], project).stdout
-      + run("git", ["status", "--porcelain", "--untracked-files=normal", "--", ...WORKFLOW_FILES.map(name => `.github/workflows/${name}`)], files.root).stdout;
+      + run("git", ["status", "--porcelain", "--untracked-files=normal", "--", ...workflowFiles.map(name => `.github/workflows/${name}`)], files.root).stdout;
     const paths = [...new Set(pending.split("\n").map(line => line.slice(3).trim()).filter(Boolean))];
     if (paths.length) checks.push({ step: 6, id: "committed", status: "fail", code: "SETUP_FILES_UNCOMMITTED",
       message: `Setup files are not committed: ${list(paths)}. CI reads them from the pushed repository.`,
       nextAction: "Commit them, push, and merge them into the default branch." });
   }
-  if (options.online !== false) checks.push(...await easChecks(project, config, run, environment, options.simulator));
-  else checks.push({ step: 1, id: "eas", status: "skip", message: "Expo Services login, project, simulator access and build profile were not checked (--offline)." });
-  if (options.github !== false && files.root) checks.push(...githubChecks(files.root, config, secretNames, run));
+  if (!webOnly) {
+    if (options.online !== false) checks.push(...await easChecks(project, config, run, environment, options.simulator));
+    else checks.push({ step: 1, id: "eas", status: "skip", message: "Expo Services login, project, simulator access and build profile were not checked (--offline)." });
+  }
+  if (options.github !== false && files.root) checks.push(...githubChecks(files.root, config, secretNames, run, webOnly));
   else if (files.root) checks.push({ step: 7, id: "github", status: "skip", message: `Repository settings were not checked (${options.online === false ? "--offline" : "--no-github"}).` });
   checks.sort((a, b) => a.step - b.step);
   return { ok: !checks.some(check => check.status === "fail"), mode: config.mode, checks, ...(routes ? { routes } : {}) };
@@ -668,13 +694,15 @@ export async function runCaptureCheck(options: { project: string; output: string
     message: `The capture check output ${output} is not inside the system temporary directory ${temporary}.`,
     nextAction: "Omit --output to use a new temporary directory, or pass a directory inside the system temporary directory." });
   let failure: CaptureCheckResult["failure"];
+  let baselineDirectory: string | undefined;
   try {
     // Agent mode with no API key set uses the local claude or codex login, as a local review does.
     const subscription = config.mode === "agent" && config.agent !== undefined && !(options.environment ?? process.env)[PROVIDERS[config.agent.provider].secret]?.trim();
-    await runBaselineCi({ ...(options.platform ? { platform: options.platform } : {}), project, sha: commit, output, config, useLocalEasSession: true,
+    const baseline = await runBaselineCi({ ...(options.platform ? { platform: options.platform } : {}), project, sha: commit, output, config, useLocalEasSession: true,
       ...(subscription ? { subscription: true } : {}),
       ...(options.environment ? { environment: options.environment } : {}), ...(options.runner ? { runner: options.runner } : {}),
       ...(options.progress ? { progress: options.progress } : {}) });
+    baselineDirectory = baseline.directory;
   } catch (error) {
     const ci = toCiError(error);
     failure = { code: ci.code, message: ci.message, nextAction: ci.nextAction };
@@ -683,7 +711,7 @@ export async function runCaptureCheck(options: { project: string; output: string
     try { return JSON.parse(await readFile(path, "utf8")) as T; } catch { return undefined; }
   };
   const plan = await read<SourceCapturePlan>(join(output, "execution-plan.json"));
-  const exportDirectory = join(output, "baseline-export");
+  const exportDirectory = baselineDirectory ?? join(output, "baseline-export");
   const routes = plan ? summarizeCaptureCheck(plan, await read<CaptureBundle>(join(exportDirectory, "bundle.json")), exportDirectory) : [];
   return { ok: !failure && routes.every(route => route.status === "captured"), commit, output, routes, ...(failure ? { failure } : {}) };
 }

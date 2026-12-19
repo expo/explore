@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { buildVerifiedPlan } from "./verified-plan.js";
+import { sourceRouteNames } from "../source/route-providers/route-id.js";
 import { runCiMap, type CiMapOptions, type CommandRunner } from "../capture/run.js";
+import { filterApplicableSetup, runWebCapture, type WebBaseline, type WebViewportCaptureResult, type WebCaptureSurface, type WebCaptureOptions } from "../capture/web/execute.js";
 import type { RepackShare } from "../capture/eas-build.js";
 import { resolveColorSchemes, routeIdOfScreen, type ColorScheme } from "../capture/appearance.js";
 import { baseEnvironment } from "../capture/common.js";
@@ -17,7 +19,7 @@ import { abandonSharedBuilds } from "../capture/shared-build.js";
 import { prepareCaptureReview, readCaptureBundle } from "../review/capture-review.js";
 import { quarantineReviewContract } from "../contracts/review-validation.js";
 import { agentCaptureConstraints } from "../capture/agent/source-context.js";
-import { captureArtifactCacheMayMatch, captureRecipeConfig, incompleteCaptureReason, restoreCaptureArtifactCache, writeCaptureArtifactCache } from "./artifact-cache.js";
+import { captureArtifactCacheMayMatch, captureRecipeConfig, incompleteCaptureReason, readCachedFrames, restoreCaptureArtifactCache, writeCaptureArtifactCache } from "./artifact-cache.js";
 import { runCiMapOnWorker } from "./capture-worker.js";
 import { DEFAULT_BASELINE_WAIT_MINUTES, awaitPendingBaseline, type BaselineWaitOptions } from "./baseline-wait.js";
 import { writeCiReportInput, readAppDirectory } from "../report/artifact.js";
@@ -27,7 +29,7 @@ import { projectComparePresentation, projectPullRequestPresentation, type Review
 import { renderPublicComment, platformSectionMerge, type PublicCommentState } from "../report/pr-comment-body.js";
 import { upsertStickyComment } from "../report/pr-comment.js";
 import { viewerLinks } from "../report/viewer-links.js";
-import { DEFAULT_EXPLORE_CONFIG_PATH, captureRepack, type ExploreConfig, type ExplorePlatform } from "../config/explore-config.js";
+import { DEFAULT_EXPLORE_CONFIG_PATH, captureRepack, webViewportTargets, type ExploreConfig, type ExplorePlatform } from "../config/explore-config.js";
 import { prepareCiExploration, type PrepareCiExplorationOptions } from "../capture/agent/exploration.js";
 import { generateAgentChangeNotes } from "../capture/agent/change-notes.js";
 import { CiError, environmentSecrets, serializeCiError, toCiError } from "../shared/ci-errors.js";
@@ -36,6 +38,7 @@ import { createSourceChangeSummaries } from "../source/change-summary.js";
 import { assertNoCaptureHealthIssues, capturedEvidenceInDoubt, partitionCaptureHealthIssues, renderCaptureIssueAnnotation, renderComparisonDiagnosticAnnotation, renderNotesUnavailableAnnotation, renderReviewGapAnnotation, sortedCaptureHealthIssues } from "../capture/health.js";
 import { EXPLORE_PACKAGE, EXPLORE_VERSION, packageBin } from "../shared/package-paths.js";
 import { agentDeviceLauncher, ensureArgentToolServer, ensureController } from "../shared/controller-cache.js";
+import { canonicalJson } from "../shared/canonical-json.js";
 import { silentProgress, type Progress } from "../shared/progress.js";
 import { createTimings, phaseSequence, silentTimings, type RecordedEvent, type Timings } from "../shared/timings.js";
 
@@ -75,11 +78,13 @@ type CaptureClock = { now?: (() => number) | undefined; sleep?: ((milliseconds: 
 const execFileAsync = promisify(execFile);
 
 function captureOptions(config: ExploreConfig, environment: NodeJS.ProcessEnv, runner?: CommandRunner, clock: CaptureClock = {}) {
-  return { ...(runner && clock.now ? { now: clock.now } : {}), ...(runner && clock.sleep ? { sleep: clock.sleep } : {}), platform: config.app.platform, bundleId: config.app.bundleId,
+  const platform = config.app.platform === "web" ? "ios" as const : config.app.platform;
+  const controller = config.capture.controller === "argent" ? "argent" as const : undefined;
+  return { ...(runner && clock.now ? { now: clock.now } : {}), ...(runner && clock.sleep ? { sleep: clock.sleep } : {}), platform, bundleId: config.app.bundleId,
     ...(config.app.scheme ? { scheme: config.app.scheme } : {}), device: config.device.name, ...(config.device.pose ? { devicePose: config.device.pose } : {}),
     easProfile: config.app.easProfile, expoToken: environment.EXPO_TOKEN ?? "",
     maxScreens: 5000, maxActions: config.capture.maxActions, maxDurationMinutes: config.capture.maxMinutes,
-    setup: config.setup ?? [], forceFreshBuild: false, confirmExternalRun: true, confirmTrustedSource: true, repack: captureRepack(config), appearance: config.capture.appearance, launch: config.capture.launch, reset: config.capture.reset, unattributed: config.capture.unattributed, ...(config.capture.readinessSeconds !== undefined ? { readinessSeconds: config.capture.readinessSeconds } : {}), ...(config.capture.controller ? { controller: config.capture.controller } : {}),
+    setup: config.setup ?? [], forceFreshBuild: false, confirmExternalRun: true, confirmTrustedSource: true, repack: captureRepack(config), appearance: config.capture.appearance, launch: config.capture.launch, reset: config.capture.reset, unattributed: config.capture.unattributed, ...(config.capture.readinessSeconds !== undefined ? { readinessSeconds: config.capture.readinessSeconds } : {}), ...(controller ? { controller } : {}),
     ...(config.capture.simulator ? { simulator: config.capture.simulator } : {}),
     environment, ...(runner ? { runner } : {}), easCommand: packageBin("eas-cli", "eas"), agentDeviceCommand: agentDeviceLauncher(environment), repackCommand: packageBin("@expo/repack-app", "repack-app") };
 }
@@ -272,6 +277,7 @@ function recordAgentUsage(output: string, phase: () => AgentUsagePhase): NonNull
   };
 }
 export type PublicCiOptions = {
+  webTargets?: WebCaptureOptions["viewportTargets"];
   /** Replaces the agent-device screenshot comparator (tests exercise comparator failures with it). */
   measure?: Parameters<typeof assessPublicEvidence>[0]["measure"];
   /** Set when the workflow passes --platform; artifact and report names then carry the platform suffix. */
@@ -376,10 +382,20 @@ export async function runPublicCi(options: PublicCiOptions) {
   const environment = options.environment ?? process.env;
   const transport = options.transport ?? fetch;
   const now = options.now ?? Date.now;
-  const githubToken = requireSecret(environment, "GITHUB_TOKEN");
   assertRunIdentity(environment);
   const pr = projectPullRequestPresentation(JSON.parse(await readFile(options.pullRequestPath, "utf8")));
   const { projects, output, state } = await prepareCiRun(options, environment, pr);
+  // Web reviews publish from a separate runner. No GitHub credential is needed while executing app code.
+  if (options.config.app.platform === "web") {
+    return runCiReview({ ...options, projects, output, state, presentation: pr, environment,
+      runId: environment.GITHUB_RUN_ID!, runAttempt: environment.GITHUB_RUN_ATTEMPT!,
+      assertCurrentHead: async () => {
+        for (const side of ["base", "head"] as const) assertCheckout(projects[side], pr[side].sha);
+      },
+      postComment: async () => {},
+    });
+  }
+  const githubToken = requireSecret(environment, "GITHUB_TOKEN");
   // One write at a time, each rendering the state when its turn comes: a progress post still in flight can never land
   // after a later phase's post, or the failure's, and undo it.
   let writing = Promise.resolve();
@@ -479,6 +495,7 @@ function planSummary(plan: SourceCapturePlan, baseline = false): string {
 
 /** Shared capture/review orchestration; adapters own run identity and publication. */
 export async function runCiReview(options: {
+  webTargets?: WebCaptureOptions["viewportTargets"];
   projects: { base: string; head: string }; output: string; config: ExploreConfig;
   presentation: ReviewPresentation; runId: string; runAttempt: string;
   platforms?: ExplorePlatform[];
@@ -511,6 +528,7 @@ export async function runCiReview(options: {
   /** Stops the captures between steps; model requests take it through agentSessionFactory. */
   signal?: AbortSignal;
 }) {
+  if (options.config.app.platform === "web") return runWebCiReview(options);
   const { projects, output, config, environment, state, assertCurrentHead, postComment } = options;
   const progress = options.progress ?? silentProgress;
   const timings = createTimings({ path: options.timingsPath, secrets: environmentSecrets(environment) });
@@ -747,7 +765,7 @@ export async function runCiReview(options: {
     await assertCurrentHead(); await postComment();
     phases.end();
     timings.record({ type: "finish", outcome: "ok" });
-    return { ...result, evidence, inputPath };
+    return { ...result, evidence, inputPath, targetResults: undefined as Array<{ target: RunTarget; inputPath: string; review: typeof result.review; evidence: typeof evidence }> | undefined };
   } catch (error) {
     state.phase = "failed"; const diagnostic = serializeCiError(error, { secrets: secretValues });
     const cancelled = diagnostic.code === "CAPTURE_CANCELLED";
@@ -766,7 +784,288 @@ export async function runCiReview(options: {
   }
 }
 
-export async function runBaselineCi(options: { platform?: ExplorePlatform; project: string; sha: string; output: string; config: ExploreConfig; environment?: NodeJS.ProcessEnv; runner?: CommandRunner;
+function webCaptureSurfaces(plan: SourceCapturePlan, side: "base" | "head"): WebCaptureSurface[] {
+  const selectedIds = plan[`${side}CaptureSurfaceIds`];
+  const byId = new Map(plan.surfaces.map(surface => [surface.id, surface]));
+  const result: WebCaptureSurface[] = [];
+  for (const id of selectedIds) {
+    const row = byId.get(id);
+    const source = side === "head" ? row?.headSurface : row?.baseSurface;
+    if (!source) continue;
+    result.push({
+      id: source.id,
+      pattern: source.logicalPath,
+      routeNames: sourceRouteNames(source),
+      link: source.path ?? source.logicalPath,
+      routeFile: source.routeFile,
+      ...(source.parameters ? { params: source.parameters } : {}),
+    });
+  }
+  return result;
+}
+
+// Only the selected viewport and the setup actions that actually ran affect a cached web frame.
+// The runtime comes from the fresh Head pass, including the installed browser and Playwright versions.
+function webRecipe(config: ExploreConfig, plan: SourceCapturePlan, side: "base" | "head",
+  target: WebViewportCaptureResult, environment: NodeJS.ProcessEnv) {
+  const { baselineCache: _enabled, viewports: _viewports, browser: _browser, ...web } = config.web ?? {};
+  const setup = filterApplicableSetup(config.setup, webCaptureSurfaces(plan, side));
+  return {
+    inventory: plan.surfaces.map(row => row[`${side}Surface`]).filter(Boolean),
+    profile: target.bundle.profile,
+    toolsCommit: environment.TOOLS_COMMIT || EXPLORE_PACKAGE,
+    config: canonicalJson({ web, setup, parameters: config.parameters, target: target.target, execution: target.execution,
+      readinessSeconds: config.capture.readinessSeconds, image: environment.ImageVersion, platform: process.platform, arch: process.arch }),
+  };
+}
+
+async function restoreWebBaselines(source: string, plan: SourceCapturePlan, config: ExploreConfig,
+  targets: WebViewportCaptureResult[], environment: NodeJS.ProcessEnv, progress: Progress) {
+  const baselines = new Map<string, WebBaseline>();
+  for (const target of targets) {
+    const id = target.target.id;
+    const cached = await readCachedFrames({
+      ...webRecipe(config, plan, "base", target, environment), sourceDirectory: join(source, id),
+      commit: plan.baseSha, selectedIds: plan.baseCaptureSurfaceIds, runtimeProfile: target.bundle.runtimeProfile,
+    });
+    if (cached) baselines.set(id, { ...cached, execution: target.execution });
+    else progress(`${id}: no compatible web baseline, capturing Base`);
+  }
+  return baselines;
+}
+
+/**
+ * Web capture/review orchestration: builds and serves each commit once in headless Playwright,
+ * captures all configured web viewports (mobile, tablet, desktop) × color schemes in one run,
+ * compares each viewport via pure-Node pixel diff + DOM accessibility diff, and writes a
+ * per-viewport `report-input.json` under `targets/<viewportTargetId>/` plus the primary `report-input.json`.
+ */
+async function runWebCiReview(options: Parameters<typeof runCiReview>[0]) {
+  const { projects, output, config, environment, state, assertCurrentHead, postComment } = options;
+  const progress = options.progress ?? silentProgress;
+  const timings = createTimings({ path: options.timingsPath, secrets: environmentSecrets(environment) });
+  timings.record(runHeader(environment, config));
+  const phases = phaseSequence(timings);
+  const pr = options.presentation;
+  const now = options.now ?? Date.now;
+  const secretValues = environmentSecrets(environment);
+  let stage = "plan";
+  const allViewportTargets = options.webTargets ?? webViewportTargets(config);
+  const runTargets: RunTarget[] = allViewportTargets.map(({ id, platform, label }) => ({ id, platform, label }));
+  const targetDir = (targetId: string) => join(output, "targets", targetId);
+  try {
+    phases.enter("plan");
+    progress(`planning web review of ${pr.head.sha.slice(0, 8)} against base ${pr.base.sha.slice(0, 8)} (scope ${config.exploration.scope})`);
+    const plan = await buildVerifiedPlan({ baseProject: projects.base, headProject: projects.head,
+      baseSha: pr.base.sha, headSha: pr.head.sha, config, output });
+    progress(planSummary(plan));
+    if (plan.baseSha !== plan.headSha) {
+      const summaries = createSourceChangeSummaries({ baseProject: projects.base, headProject: projects.head, plan });
+      for (const surface of plan.surfaces) surface.sourceChange = summaries[surface.id]!;
+      await writeFile(join(output, "execution-plan.json"), JSON.stringify(plan));
+    }
+    state.inventory = { routes: plan.surfaces.filter(row => row.headSurface).length };
+    state.warnings = [...new Set([...plan.unresolved, ...plan.diagnostics.base, ...plan.diagnostics.head])].sort();
+    state.capture = { planned: { base: plan.baseCaptureSurfaceIds.length, head: plan.headCaptureSurfaceIds.length },
+      done: { base: 0, head: 0 }, baseFromCache: false };
+    if (runTargets.length > 0) state.target = runTargets[0]!;
+    if (runTargets.length > 1) state.targets = runTargets;
+    await assertCurrentHead(); await postComment();
+
+    stage = "preflight"; phases.enter("preflight");
+    const active = plan.headCaptureSurfaceIds.length + plan.baseCaptureSurfaceIds.length > 0;
+    if (active) await options.prepareCapture?.();
+
+    phases.enter("capture");
+    let baselines = new Map<string, WebBaseline>();
+    for (const side of ["head", "base"] as const) {
+      stage = `capture-${side}`; state.phase = "capturing"; state.capture.current = side;
+      await postComment();
+      const surfaces = webCaptureSurfaces(plan, side);
+      const buildId = pr.origin === "local" ? `local-${pr.runId}-${side}` : pr.origin === "compare" ? `compare-${options.runId}-${side}` : `pr-${pr.number}-${side}`;
+      const captured = await runWebCapture({
+        baselines, viewportTargets: allViewportTargets,
+        project: projects[side],
+        commit: pr[side].sha,
+        config,
+        surfaces,
+        outputDirectory: join(output, `${side}-export`),
+        outputDirectoryForTarget: targetId => join(targetDir(targetId), `${side}-export`),
+        environment,
+        side,
+        buildId,
+        name: config.app.name ?? pr.repository,
+        sourceNavigation: plan.navigation[side],
+        ...(options.timingsPath ? { timingsPath: options.timingsPath } : {}),
+        progress: message => progress(`${side}: ${message}`),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      if (side === "head" && config.web?.baselineCache && environment.EXPLORE_WEB_BASELINE
+        && plan.baseCaptureSurfaceIds.length && surfaces.length) {
+        baselines = await restoreWebBaselines(environment.EXPLORE_WEB_BASELINE, plan, config, captured.targets, environment, progress);
+        state.capture.baseFromCache = baselines.size > 0;
+      }
+      const firstCaptured = captured.targets[0];
+      if (firstCaptured) {
+        state.capture.done[side] = Object.keys(firstCaptured.bundle.images).filter(id => !routeIdOfScreen(id).scheme).length;
+        if (side === "head") {
+          state.build = {
+            platform: "web",
+            easProfile: config.app.easProfile,
+            ...(firstCaptured.bundle.appName ? { appName: firstCaptured.bundle.appName } : {}),
+          };
+        }
+      }
+    }
+    delete state.capture.current;
+
+    stage = "compare"; phases.enter("compare");
+    progress(`comparing base and head captures across ${allViewportTargets.length} web viewport${allViewportTargets.length === 1 ? "" : "s"}`);
+    const targetResults: Array<{
+      target: RunTarget;
+      inputPath: string;
+      review: Awaited<ReturnType<typeof prepareCaptureReview>>["review"];
+      assets: Awaited<ReturnType<typeof prepareCaptureReview>>["assets"];
+      evidence: Awaited<ReturnType<typeof assessPublicEvidence>>;
+    }> = [];
+    for (const viewportTarget of allViewportTargets) {
+      const vtRunTarget: RunTarget = { id: viewportTarget.id, platform: "web", label: viewportTarget.label };
+      const vtDir = targetDir(viewportTarget.id);
+      const sides = {
+        base: await evidenceSide(join(vtDir, "base-export")),
+        head: await evidenceSide(join(vtDir, "head-export")),
+      };
+      const evidence = await assessPublicEvidence({
+        platform: "web",
+        systemRegions: [],
+        plan,
+        ...sides,
+        ...(options.measure ? { measure: options.measure } : {}),
+        profile: sides.head.bundle.profile || config.app.easProfile || "web",
+      });
+      const prepared = await prepareCaptureReview({
+        plan,
+        pullRequest: pr,
+        baseDirectory: sides.base.directory,
+        headDirectory: sides.head.directory,
+        systemRegions: [],
+        runId: options.runId,
+        runAttempt: options.runAttempt,
+        assertCurrentHead,
+        assessments: evidence.surfaces,
+        platforms: options.platforms ?? ["web"],
+        target: vtRunTarget,
+        ...(runTargets.length > 1 ? { targets: runTargets } : {}),
+        ...(sides.head.execution?.viewport ? { viewport: sides.head.execution.viewport } : {}),
+        app: {},
+      });
+      const contract = quarantineReviewContract(prepared.review);
+      for (const gap of contract.gaps) {
+        progress(renderReviewGapAnnotation(gap));
+        evidence.summary.diagnostics.push({
+          surfaceId: gap.surfaceId ?? gap.section ?? "report",
+          code: "REVIEW_CONTRACT_GAP",
+          stage: "review",
+          message: `${gap.message} (${gap.dropped} omitted)`,
+          nextAction: "Report this with the diagnostics artifact; the rest of the report is unaffected.",
+          retryable: false,
+        });
+      }
+      prepared.review = contract.review;
+
+      stage = "capture-validation";
+      const health = partitionCaptureHealthIssues(sortedCaptureHealthIssues((["base", "head"] as const).map(side => ({
+        bundle: sides[side].bundle, selectedIds: plan[`${side}CaptureSurfaceIds`], side,
+      }))));
+      assertNoCaptureHealthIssues(health.integrity);
+      for (const issue of health.unavailable) progress(renderCaptureIssueAnnotation(issue));
+
+      stage = "comparison-validation";
+      const { visual, accessibility, comparison } = evidence.summary;
+      if (comparison.eligible > 0 && (!visual || !accessibility || visual.compared + visual.failed === 0 || accessibility.compared + accessibility.failed === 0)) {
+        throw new CiError({
+          code: "COMPARISON_INCOMPLETE",
+          stage,
+          message: `Verified screenshots were captured for ${viewportTarget.id}, but required evidence comparison did not run.`,
+          nextAction: "Inspect the comparison diagnostics and rerun Explore.",
+          details: { diagnostics: evidence.summary.diagnostics },
+        });
+      }
+      const failedComparisons = evidence.summary.diagnostics.filter(diagnostic => diagnostic.stage === "compare");
+      for (const diagnostic of failedComparisons) progress(renderComparisonDiagnosticAnnotation(diagnostic));
+
+      const targetCommentState: PublicCommentState = {
+        ...state,
+        phase: "ready",
+        target: vtRunTarget,
+        ...(runTargets.length > 1 ? { targets: runTargets } : {}),
+        review: prepared.review,
+        evidence: evidence.summary,
+        updatedAt: now(),
+      };
+      const vtInputPath = join(vtDir, "report-input.json");
+      await writeCiReportInput({
+        inputPath: vtInputPath,
+        publicReview: prepared.review,
+        assets: prepared.assets,
+        commentState: targetCommentState,
+        ...(config.report?.preview ? { preview: config.report.preview } : {}),
+      });
+      targetResults.push({
+        target: vtRunTarget,
+        inputPath: vtInputPath,
+        review: prepared.review,
+        assets: prepared.assets,
+        evidence,
+      });
+    }
+
+    const primary = targetResults[0]!;
+    state.phase = "ready";
+    state.target = primary.target;
+    state.review = primary.review;
+    state.evidence = primary.evidence.summary;
+    const primaryInputPath = join(output, "report-input.json");
+    await writeCiReportInput({
+      inputPath: primaryInputPath,
+      publicReview: primary.review,
+      assets: primary.assets,
+      commentState: state,
+      ...(config.report?.preview ? { preview: config.report.preview } : {}),
+    });
+    await writeFile(join(output, "execution.json"), JSON.stringify({
+      runId: options.runId, runAttempt: options.runAttempt,
+      baseSha: pr.base.sha, headSha: pr.head.sha, startedAt: state.startedAt, completedAt: now(),
+      capture: state.capture, targets: targetResults.map(item => item.target.id),
+    }));
+
+    phases.enter("report");
+    progress("writing the web reports");
+    await assertCurrentHead(); await postComment();
+    phases.end();
+    timings.record({ type: "finish", outcome: "ok" });
+    return {
+      review: primary.review,
+      assets: primary.assets,
+      evidence: primary.evidence,
+      inputPath: primaryInputPath,
+      targetResults: targetResults.map(({ target, inputPath, review, evidence }) => ({ target, inputPath, review, evidence })),
+    };
+  } catch (error) {
+    state.phase = "failed";
+    const diagnostic = serializeCiError(error, { secrets: secretValues });
+    const cancelled = diagnostic.code === "CAPTURE_CANCELLED";
+    phases.end(cancelled ? "cancelled" : "failed", diagnostic.code);
+    timings.record({ type: "finish", outcome: cancelled ? "cancelled" : "failed", code: diagnostic.code });
+    state.failure = { step: stage, message: `${diagnostic.code}: ${diagnostic.message} ${diagnostic.nextAction}` };
+    if (options.canPublish?.() !== false) {
+      try { await postComment(); } catch { /* Retain original failure. */ }
+    }
+    throw error;
+  }
+}
+
+export async function runBaselineCi(options: { webTargets?: WebCaptureOptions["viewportTargets"]; platform?: ExplorePlatform; project: string; sha: string; output: string; config: ExploreConfig; environment?: NodeJS.ProcessEnv; runner?: CommandRunner;
   /** Every target config.yaml captures, so this baseline takes its target's share of `capture.maxSessions`. */
   targets?: RunTarget[];
   /** The targets with a device pose (foldables), which take the sessions `capture.maxSessions` does not divide evenly. */
@@ -787,7 +1086,7 @@ export async function runBaselineCi(options: { platform?: ExplorePlatform; proje
   assertCheckout(options.project, options.sha);
   const timings = createTimings({ path: options.timingsPath, labels: { side: "baseline" }, secrets: environmentSecrets(environment) });
   timings.record(runHeader(environment, options.config));
-  if (!options.runner) await controllersTimed(timings, () => prefetchControllers(options.config, environment, options.progress ?? silentProgress));
+  if (!options.runner && options.config.app.platform !== "web") await controllersTimed(timings, () => prefetchControllers(options.config, environment, options.progress ?? silentProgress));
   const phases = phaseSequence(timings);
   try {
     phases.enter("plan");
@@ -815,6 +1114,39 @@ async function captureBaseline(options: Parameters<typeof runBaselineCi>[0], env
   progress(planSummary(plan, true));
   const active = plan.headCaptureSurfaceIds.length > 0;
   phases.enter("preflight");
+  if (options.config.app.platform === "web") {
+    phases.enter("capture");
+    const surfaces = webCaptureSurfaces(plan, "head");
+    const directory = join(output, "baseline-export");
+    const captured = await runWebCapture({
+      ...(options.webTargets ? { viewportTargets: options.webTargets } : {}),
+      project: options.project,
+      commit: options.sha,
+      config: options.config,
+      surfaces,
+      outputDirectory: directory,
+      environment,
+      side: "head",
+      buildId: `baseline-${options.sha.slice(0, 12)}`,
+      name: options.config.app.name ?? "Web App",
+      sourceNavigation: plan.navigation.head,
+      ...(options.timingsPath ? { timingsPath: options.timingsPath } : {}),
+      progress,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    phases.enter("report");
+    const primary = captured.targets[0]!;
+    const health = partitionCaptureHealthIssues(sortedCaptureHealthIssues(captured.targets.map(({ bundle }) =>
+      ({ bundle, selectedIds: plan.headCaptureSurfaceIds, side: "head" as const }))));
+    assertNoCaptureHealthIssues(health.integrity);
+    let cached = false;
+    if (options.config.web?.baselineCache) for (const target of captured.targets) {
+      const saved = await writeCaptureArtifactCache(target.outputDirectory, webRecipe(options.config, plan, "head", target, environment));
+      if (saved) cached = true;
+      else progress(`${target.target.id}: no reusable web baseline saved`);
+    }
+    return { directory: primary.outputDirectory, cached, captured: Object.keys(primary.bundle.images).length, unavailable: health.unavailable.length, result: captured };
+  }
   if (active && !options.useLocalEasSession) requireSecret(environment, "EXPO_TOKEN");
   let usagePhase: AgentUsagePhase = "preflight";
   const exploration = await prepareCiExploration(options.config, options.project, environment, active,

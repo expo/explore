@@ -20,13 +20,14 @@ const config = (platform) => ({
   capture: { maxMinutes: 30, maxActions: 500 },
 });
 
-test("config accepts app.platform android and keeps ios as the default", () => {
+test("config accepts app.platform android and web and keeps ios as the default", () => {
   assert.equal(validateExploreConfig(config("android")).app.platform, "android");
   assert.equal(validateExploreConfig(config("ios")).app.platform, "ios");
+  assert.equal(validateExploreConfig(config("web")).app.platform, "web");
   const unset = config("ios");
   delete unset.app.platform;
   assert.equal(validateExploreConfig(unset).app.platform, "ios");
-  assert.throws(() => validateExploreConfig(config("web")), /app\.platform/);
+  assert.throws(() => validateExploreConfig(config("tvos")), /app\.platform/);
 });
 
 test("Android capture profiles build an APK without a development client", () => {

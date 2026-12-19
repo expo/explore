@@ -5,7 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { tsImport } from "tsx/esm/api";
 
-const { DEFAULT_EXPLORE_CONFIG_PATH, assertExecutionMode, parseExploreConfig, readExploreConfig, validateExploreConfig, configPlatforms, configTargets, resolvePlatformConfig, resolveTargetConfig, withRunOverrides, captureRepack, hostedRepackPeers } =
+const { DEFAULT_EXPLORE_CONFIG_PATH, assertExecutionMode, parseExploreConfig, readExploreConfig, validateExploreConfig, configPlatforms, configTargets,
+  configuredWebViewports, webViewportTargets, resolvePlatformConfig, resolveTargetConfig, withRunOverrides, captureRepack, hostedRepackPeers } =
   await tsImport("../../src/config/explore-config.ts", import.meta.url);
 
 const SOURCE = `app:
@@ -18,6 +19,48 @@ device:
   name: iPhone 17 Pro
 `;
 const base = () => ({ app: { bundleId: "com.example.app", easProfile: "explore" }, device: { name: "iPhone 17 Pro" } });
+
+test("web baseline caching requires an explicit boolean opt-in", () => {
+  const config = web => validateExploreConfig({ app: { platform: "web" }, web });
+  assert.equal(config({}).web?.baselineCache ?? false, false);
+  for (const baselineCache of [true, false]) assert.equal(config({ baselineCache }).web.baselineCache, baselineCache);
+  for (const baselineCache of ["true", 1, null]) assert.throws(() => config({ baselineCache }), /web.baselineCache must be a boolean/);
+  assert.throws(() => config({ cache: true }), /unsupported field cache/);
+});
+
+test("web render controls are optional, preserve zero and reject invalid values", () => {
+  const config = web => validateExploreConfig({ app: { platform: "web" }, web }).web;
+  assert.deepEqual(config({}), {});
+  const settings = { readyPath: "/health", readySelector: '[data-scene="ready"]', animationTimeMs: 0, webgpu: "software" };
+  assert.deepEqual(config(settings), settings);
+  assert.equal(config({ animationTimeMs: 60_000 }).animationTimeMs, 60_000);
+  for (const readySelector of [true, null, " ", "body\0main", "x".repeat(513)]) {
+    assert.throws(() => config({ readySelector }), /web.readySelector/);
+  }
+  for (const animationTimeMs of [-1, 60_001, 1.2, "0", null]) {
+    assert.throws(() => config({ animationTimeMs }), /web.animationTimeMs must be a whole number from 0 to 60000/);
+  }
+  for (const webgpu of [true, false, "auto", "gpu", null]) {
+    assert.throws(() => config({ webgpu }), /web.webgpu must be one of software, hardware/);
+  }
+});
+
+test("WebGPU checks the effective browser of each expanded web target without blocking a native selection", () => {
+  const web = { webgpu: "hardware", readySelector: "#ready", animationTimeMs: 1000 };
+  const config = validateExploreConfig({ ...base(), web: { ...web, browser: "firefox" }, targets: {
+    iphone: { platform: "ios" },
+    scene: { platform: "web", browser: "chromium" },
+    safari: { platform: "web", browser: "webkit" },
+  } });
+  assert.equal(resolveTargetConfig(config, { target: "iphone" }).app.platform, "ios");
+  const scene = resolveTargetConfig(config, { target: "scene" });
+  assert.deepEqual(scene.web, { ...web, browser: "chromium" });
+  assert.deepEqual(webViewportTargets(scene).map(viewport => viewport.browser), ["chromium", "chromium", "chromium"]);
+  assert.throws(() => configuredWebViewports(config), /web.webgpu requires Chromium, but safari uses webkit/);
+  const platforms = validateExploreConfig({ ...base(), web, platforms: { web: { browser: "firefox" } } });
+  assert.throws(() => configuredWebViewports(platforms), /web.webgpu requires Chromium, but web uses firefox/);
+  assert.equal(configuredWebViewports(validateExploreConfig({ app: { platform: "web" }, web }))[0].browser, "chromium");
+});
 
 test("normalizes current configuration with deterministic defaults and no version label", () => {
   assert.deepEqual(parseExploreConfig(SOURCE), {
@@ -68,7 +111,8 @@ test("validates device, capture limits, providers, paths, and custom app schemes
     assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, scheme } }), /custom scheme/);
   }
   assert.equal(validateExploreConfig({ ...base(), app: { ...base().app, platform: "android" } }).app.platform, "android");
-  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }), /app.platform/);
+  assert.equal(validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }).app.platform, "web");
+  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "tvos" } }), /app.platform/);
   assert.throws(() => validateExploreConfig({ ...base(), device: { name: "bad\nname" } }), /control characters/);
 });
 
@@ -233,9 +277,10 @@ test("platforms: the map adds Android next to the flat iOS fields and flattens p
   assert.deepEqual(configPlatforms(validateExploreConfig({ ...base(), platforms: { android: { bundleId: "com.example.app", easProfile: "x" } } })), ["android"]);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: { android: {} } }), /platforms.android needs bundleId and easProfile/);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: {} }), /platforms must list/);
-  assert.throws(() => validateExploreConfig({ ...base(), platforms: { web: {} } }), /unsupported field web/);
+  assert.deepEqual(configPlatforms(validateExploreConfig({ ...base(), platforms: { web: {} } })), ["web"]);
+  assert.throws(() => validateExploreConfig({ ...base(), platforms: { tvos: {} } }), /unsupported field tvos/);
   assert.throws(() => validateExploreConfig({ ...base(), platforms: { ios: { simulator: true } } }), /unsupported field simulator/);
-  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "web" } }), /app.platform must be one of ios, android/);
+  assert.throws(() => validateExploreConfig({ ...base(), app: { ...base().app, platform: "tvos" } }), /app.platform must be one of ios, android, web/);
 });
 
 test("ci.trustedAuthors is a short list of GitHub logins", () => {
@@ -270,7 +315,7 @@ test("--controller overrides the config's controller for one run and is validate
   assert.equal(argent.capture.controller, "argent");
   assert.deepEqual(withRunOverrides(argent, { controller: "agent-device" }), plain);
   assert.deepEqual(withRunOverrides(plain, {}), plain);
-  assert.throws(() => withRunOverrides(plain, { controller: "appium" }), /--controller must be agent-device or argent/);
+  assert.throws(() => withRunOverrides(plain, { controller: "appium" }), /--controller must be agent-device, argent, or playwright/);
 });
 
 test("capture.simulator: local runs on a simulator on this Mac; eas, the default, leaves the config as it was", () => {
@@ -347,7 +392,7 @@ test("a config without targets has one target per platform, named after it", () 
 });
 
 test("target ids and entries are validated", () => {
-  for (const targets of [{ Base: { platform: "ios" } }, { head: { platform: "ios" } }, { iphone: { platform: "web" } }, { iphone: { platform: "ios", pose: "flat" } },
+  for (const targets of [{ Base: { platform: "ios" } }, { head: { platform: "ios" } }, { iphone: { platform: "tvos" } }, { iphone: { platform: "ios", pose: "flat" } },
     { pixel: { platform: "android" } }, {}]) {
     assert.throws(() => validateExploreConfig({ ...base(), targets }), error => error.code === "CONFIG_INVALID", JSON.stringify(targets));
   }

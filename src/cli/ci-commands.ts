@@ -1,21 +1,26 @@
-import { cp, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { commitSubject, keepReports } from "./report-commands.js";
 import { createInterface } from "node:readline/promises";
 import { runPublicCi, runBaselineCi, runCompareCi } from "../ci/pipeline.js";
-import { exportCiReport, publishCiReportComment } from "../report/artifact.js";
+import { exportCiReport, publishCiReportComment, readCiReportInput } from "../report/artifact.js";
 import { collectPlatformReports, deployLocalReports, deployPreview, previewProjectSlug } from "../report/preview-deploy.js";
+import { bundleStaticSite, type StaticSiteReportInput } from "../report/static-site.js";
+import { assertPagesRun, buildPagesRevision, DEFAULT_PAGES_BRANCH, DEFAULT_PAGES_PATH_PREFIX, publishToGitHubPages } from "../report/github-pages.js";
+import { platformSectionMerge, renderPublicComment, reviewChangeCount, reviewDevice } from "../report/pr-comment-body.js";
+import { upsertStickyComment } from "../report/pr-comment.js";
+import { staticSiteLinks, viewerLinks } from "../report/viewer-links.js";
 import { startLocalReportServer } from "../report/local-report-server.js";
 import { openViewerInBrowser } from "../map/viewer-server.js";
 import { runLocalReview } from "../ci/local-review.js";
 import { publishFailureComment } from "../report/failure-comment.js";
 import { runExploreSetup } from "../config/setup.js";
-import { installCiFiles } from "../ci/workflow-install.js";
+import { WEB_WORKFLOW_FILES, installCiFiles } from "../ci/workflow-install.js";
 import { readRouteEntry } from "../ci/route-entry.js";
 import { buildVerifiedPlan } from "../ci/verified-plan.js";
 import { formatCaptureCheck, formatDoctorReport, referencedSecretNames, runCaptureCheck, runDoctor } from "../ci/doctor.js";
-import { readExploreConfig, readExploreInstructions, resolveTargetConfig, configTargets, posedTargets, hostedRepackPeers, isTargetId, withRunOverrides, warnIgnoredExpiry, configPlatforms as listPlatforms, EXPLORE_PLATFORMS, DEFAULT_EXPLORE_CONFIG_PATH, type ExplorePlatform } from "../config/explore-config.js";
+import { readExploreConfig, readExploreInstructions, resolveTargetConfig, configTargets, configuredWebViewports, posedTargets, hostedRepackPeers, isTargetId, withRunOverrides, warnIgnoredExpiry, configPlatforms as listPlatforms, EXPLORE_PLATFORMS, DEFAULT_EXPLORE_CONFIG_PATH, type ExploreConfig, type ExplorePlatform } from "../config/explore-config.js";
 import { argumentError, output, required, has, flag, flags, nonNegativeInteger, oneOf, positiveInteger } from "./args.js";
 import { help } from "./help.js";
 import { CiError } from "../shared/ci-errors.js";
@@ -93,6 +98,164 @@ export async function ciPublish(): Promise<void> {
   output({ ok: true, ...await publishCiReportComment({ inputPath: required("input"), artifactUrl: required("artifact-url"), ...(platform ? { platform } : {}), ...(target ? { target } : {}) }) });
 }
 
+async function discoverReportInputPaths(): Promise<string[]> {
+  if (has("input")) return [resolve(required("input"))];
+  const root = resolve(required("inputs"));
+  const found: string[] = [];
+  const targetsDir = join(root, "targets");
+  if (await exists(targetsDir)) {
+    const entries = (await readdir(targetsDir, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+    for (const name of entries) {
+      const candidate = join(targetsDir, name, "report-input.json");
+      if (await exists(candidate)) found.push(candidate);
+    }
+  }
+  if (!found.length) {
+    const entries = (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+    for (const name of entries) {
+      const candidate = join(root, name, "report-input.json");
+      if (await exists(candidate)) found.push(candidate);
+    }
+  }
+  if (!found.length && await exists(join(root, "report-input.json"))) found.push(join(root, "report-input.json"));
+  if (!found.length) {
+    throw new CiError({ code: "REPORT_INPUT_MISSING", stage: "export", message: `No report-input.json found under ${root}.`,
+      nextAction: "Run capture:review before bundling or publishing the static Explore site." });
+  }
+  return found;
+}
+
+/** `ci:bundle-site --inputs DIR --output DIR`: bundle one or more captured reports into a self-contained static Explore Viewer site. */
+export async function ciBundleSite(): Promise<void> {
+  const inputPaths = await discoverReportInputPaths();
+  const tempWork = await mkdtemp(join(tmpdir(), "expo-explore-static-bundle-"));
+  try {
+    const reports: StaticSiteReportInput[] = [];
+    for (const [index, inputPath] of inputPaths.entries()) {
+      const input = await readCiReportInput(inputPath);
+      const exportDir = join(tempWork, `report-${index}`);
+      await exportCiReport({ inputPath, outputPath: exportDir });
+      const target = input.commentState.target ?? input.publicReview.runtime.target;
+      const changes = reviewChangeCount(input.commentState);
+      const device = reviewDevice(input.commentState) ?? input.publicReview.runtime.device;
+      reports.push({
+        platform: input.publicReview.runtime.platform ?? input.commentState.build?.platform ?? "web",
+        ...(target ? { target } : {}),
+        directory: exportDir,
+        ...(changes === undefined ? {} : { changes }),
+        ...(device ? { device } : {}),
+      });
+    }
+    const bundled = await bundleStaticSite({
+      reports,
+      outputDirectory: resolve(required("output")),
+      ...(has("viewer-root") ? { viewerRoot: resolve(required("viewer-root")) } : {}),
+      ...(has("title") ? { title: required("title") } : {}),
+    });
+    output({ ok: true, ...bundled });
+  } finally {
+    await rm(tempWork, { recursive: true, force: true });
+  }
+}
+
+/** `ci:deploy-pages --repo DIR --site DIR --inputs DIR --slug SLUG`: publish a static Explore site to GitHub Pages and update the PR comment. */
+export async function ciDeployPages(): Promise<void> {
+  const inputPaths = await discoverReportInputPaths();
+  const loaded = await Promise.all(inputPaths.map(readCiReportInput));
+  const primary = loaded[0]!;
+  const pr = primary.publicReview.pullRequest;
+  const repoDir = resolve(required("repo"));
+  const appDir = flag("app-dir") ?? ".";
+  const configPath = flag("config") ?? DEFAULT_EXPLORE_CONFIG_PATH;
+  // Read preview hosting/branch/pathPrefix ONLY from the trusted default-branch repository checkout,
+  // never from the PR head's report-input.json, so untrusted PR edits cannot redirect contents: write pushes.
+  let trustedPreview: NonNullable<ExploreConfig["report"]>["preview"] | undefined;
+  const trustedProjectDir = resolve(repoDir, appDir);
+  if (await exists(join(trustedProjectDir, configPath))) {
+    trustedPreview = (await readExploreConfig(trustedProjectDir, configPath)).report?.preview;
+  }
+  const hosting = trustedPreview?.hosting;
+  const shouldPublishPages = hosting === undefined || hosting === "github-pages";
+  const branch = flag("branch") ?? trustedPreview?.branch ?? DEFAULT_PAGES_BRANCH;
+  const pathPrefix = flag("path-prefix") ?? trustedPreview?.pathPrefix ?? DEFAULT_PAGES_PATH_PREFIX;
+  const slug = required("slug");
+  const dryRun = has("dry-run") || has("no-push") || !shouldPublishPages;
+  const token = process.env.GITHUB_TOKEN?.trim();
+  const commenting = Boolean(token && !has("dry-run") && !has("no-push"));
+  if (commenting || !dryRun) assertPagesRun(loaded.map(item => item.publicReview), slug, process.env);
+  if (!dryRun && !token) throw new Error("GITHUB_TOKEN is required to request and verify a GitHub Pages build.");
+  const verifyCurrent = async () => {
+    const response = await fetch(`https://api.github.com/repos/${pr.repository}/pulls/${pr.number}`, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      throw new CiError({ code: "GITHUB_REQUEST_FAILED", stage: "publication",
+        message: `Could not verify pull request #${pr.number} before updating comment (${response.status}).`,
+        nextAction: "Check GITHUB_TOKEN pull-requests permissions and rerun the publish job." });
+    }
+    const current = await response.json() as { state?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } }; base?: { sha?: string } };
+    if (current.state !== "open" || current.head?.repo?.full_name !== pr.repository || current.head?.ref !== pr.head.ref
+      || current.head.sha !== pr.head.sha || current.base?.sha !== pr.base.sha) {
+      throw new CiError({ code: "PR_CHANGED", stage: "publication",
+        message: "PR closed or changed branches before the web Explore report was published.",
+        nextAction: "Run Explore for the current PR head and base before publishing a ready report." });
+    }
+  };
+  if (commenting) await verifyCurrent();
+  const published = await publishToGitHubPages({
+    repositoryDir: repoDir,
+    siteDirectory: resolve(required("site")),
+    repository: pr.repository,
+    branch,
+    pathPrefix,
+    slug,
+    ...(token ? { token } : {}),
+    dryRun,
+    push: !dryRun,
+  });
+  let commentUpdated = false;
+  if (commenting && token && pr.origin !== "compare" && pr.origin !== "local") {
+    if (!dryRun) {
+      await buildPagesRevision(pr.repository, published.commit, token);
+      await verifyCurrent();
+    }
+    const artifactUrl = flag("artifact-url");
+    for (const item of loaded) {
+      const target = item.commentState.target ?? item.publicReview.runtime.target;
+      const targetId = target?.id;
+      const links = viewerLinks({
+        repository: pr.repository,
+        headSha: pr.head.sha,
+        runId: item.publicReview.runId,
+        runAttempt: item.publicReview.runAttempt,
+        configPath: item.commentState.configPath,
+        ...(artifactUrl ? { artifactUrl } : {}),
+        ...(targetId ? { target: targetId } : {}),
+      });
+      if (!dryRun) links.preview = staticSiteLinks(published.url, targetId);
+      const state = {
+        ...item.commentState,
+        phase: "ready" as const,
+        links,
+        artifactOnly: dryRun,
+        updatedAt: Date.now(),
+      };
+      const body = renderPublicComment(state, undefined, targetId);
+      await upsertStickyComment({
+        repository: pr.repository,
+        issueNumber: pr.number,
+        body,
+        ...platformSectionMerge(state, targetId),
+        token,
+      });
+      commentUpdated = true;
+    }
+  }
+  output({ ok: true, ...published, published: !dryRun, dryRun, commentUpdated });
+}
+
 /** The failure job's comment for a job that died before Explore could post its own: `ci:failure --pr N --head SHA --base SHA [--diagnostics DIR] [--platform P]`. */
 export async function ciFailure(): Promise<void> {
   const platform = platformFlag(), target = targetFlag();
@@ -105,12 +268,12 @@ export async function ciFailure(): Promise<void> {
     ...(has("diagnostics") ? { diagnosticsPath: required("diagnostics") } : {}), ...(platform ? { platform } : {}), ...(target ? { target } : {}) }) });
 }
 
-/** `ci:pr --pr N [--output FILE]`: the live, authorized pull request; its commits go to the step outputs. */
+/** `ci:pr --pr N [--output FILE]`: the live, authorized pull request; its commits and presentation go to the step outputs. */
 export async function ciPullRequest(): Promise<void> {
   const { presentation, author } = await resolvePullRequest({ number: Number(required("pr")),
     ...(has("app-dir") ? { appDirectory: required("app-dir") } : {}), ...(has("config") ? { configPath: required("config") } : {}) });
   if (has("output")) await writeFile(required("output"), JSON.stringify(presentation));
-  await writeStepOutputs(process.env, { pr_number: String(presentation.number), base: presentation.base.sha, head: presentation.head.sha });
+  await writeStepOutputs(process.env, { pr_number: String(presentation.number), base: presentation.base.sha, head: presentation.head.sha, pr: JSON.stringify(presentation) });
   output({ ok: true, pullRequest: presentation, author });
 }
 
@@ -180,7 +343,11 @@ export async function configPlatforms(): Promise<void> {
 export async function configTargetList(): Promise<void> {
   const config = await readExploreConfig(flag("project") ?? process.cwd(), flag("config") ?? DEFAULT_EXPLORE_CONFIG_PATH);
   const targets = configTargets(config);
-  output({ ok: true, targets, maxParallel: maxParallelTargets(config.capture.maxSessions, targets.length) });
+  // Matrix jobs can select individual targets even when a grouped web capture would be invalid.
+  const webBrowsers = [...new Set(targets.filter(target => target.platform === "web")
+    .map(target => resolveTargetConfig(config, { target: target.id }).web?.browser ?? "chromium"))];
+  output({ ok: true, targets, ...(webBrowsers.length ? { webBrowsers, baselineCache: config.web?.baselineCache === true } : {}),
+    maxParallel: maxParallelTargets(config.capture.maxSessions, targets.length) });
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -194,7 +361,8 @@ export async function setup(): Promise<void> {
     // An existing config: only add or update the CI files, forwarding every app-test secret it references.
     const config = await readExploreConfig(project);
     const instructions = await readExploreInstructions(project, config);
-    const result = await installCiFiles(project, referencedSecretNames(config, instructions?.text), { force: has("force") });
+    const webOnly = configTargets(config).every(target => target.platform === "web");
+    const result = await installCiFiles(project, referencedSecretNames(config, instructions?.text), { force: has("force"), ...(webOnly ? { workflowFiles: WEB_WORKFLOW_FILES } : {}) });
     if (has("json")) output({ ok: true, workflows: result });
     else {
       for (const file of result.written) console.log(`Wrote ${file}`);
@@ -250,6 +418,13 @@ function ciInterrupt(): AbortSignal {
   return controller.signal;
 }
 
+function captureSelection(rawConfig: ExploreConfig, selection: ReturnType<typeof targetSelection>) {
+  // A single web job builds the app once across all named targets and viewports.
+  const webTargets = selection.platform === "web" && !selection.target ? configuredWebViewports(rawConfig) : undefined;
+  const primary = webTargets?.length ? configTargets(rawConfig).find(target => target.platform === "web") : undefined;
+  return { webTargets, targetConfig: resolveTargetConfig(rawConfig, primary ? { target: primary.id } : selection) };
+}
+
 export async function captureReview(): Promise<void> {
   // Refs without the CI flags: a review on this machine, with your own logins (see runLocalReview).
   if (!has("base-project") && !has("head-project") && !has("pull-request") && !has("compare")) return localReview();
@@ -260,11 +435,13 @@ export async function captureReview(): Promise<void> {
   // A release comparison's workflow may still pass --expires-in; ci:deploy says once that report.preview.expiresAfter is ignored.
   if (has("expires-in")) warnIgnoredExpiry("--expires-in");
   const overrides = { scope: flag("scope"), expiresIn: flag("expires-in"), controller: flag("controller"), simulator: flag("simulator"), repack: flag("repack") };
-  const config = withRunOverrides(resolveTargetConfig(rawConfig, selection), overrides);
+  const { webTargets, targetConfig } = captureSelection(rawConfig, selection);
+  const config = withRunOverrides(targetConfig, overrides);
   if (has("pull-request") === has("compare")) argumentError("Pass --pull-request FILE for a pull request, or --compare FILE for any two commits.", has("compare") ? "compare" : "pull-request");
   // A matrix job names its target; its artifacts, report and comment section carry the target's id.
   const named = selection.target !== undefined || selection.platform !== undefined;
   const common = { ...(named ? { target: config.target!.id } : {}), ...(selection.platform ? { platform: selection.platform } : {}),
+    ...(webTargets ? { webTargets } : {}),
     platforms: listPlatforms(rawConfig), targets: configTargets(rawConfig), posedTargets: posedTargets(rawConfig), repackPeers: hostedRepackPeers(rawConfig, config, overrides),
     baseProject: required("base-project"), headProject,
     output: required("output"), config, configPath, progress: stderrProgress(), signal: ciInterrupt(),
@@ -283,11 +460,14 @@ export async function captureBaseline(): Promise<void> {
   const project = required("project");
   const rawConfig = await readExploreConfig(project, flag("config") ?? DEFAULT_EXPLORE_CONFIG_PATH);
   const overrides = { controller: flag("controller"), simulator: flag("simulator"), repack: flag("repack") };
-  const config = withRunOverrides(resolveTargetConfig(rawConfig, targetSelection()), overrides);
+  const { webTargets, targetConfig } = captureSelection(rawConfig, targetSelection());
+  const config = withRunOverrides(targetConfig, overrides);
   const timingsPath = timingsPathFor(process.env);
   try {
-    output({ ok: true, ...await runBaselineCi({ platform: config.app.platform, project, sha: required("sha"), output: required("output"), config, targets: configTargets(rawConfig), posedTargets: posedTargets(rawConfig),
-      repackPeers: hostedRepackPeers(rawConfig, config, overrides), progress: stderrProgress(), signal: ciInterrupt(), ...(timingsPath ? { timingsPath } : {}) }) });
+    const result = await runBaselineCi({ webTargets, platform: config.app.platform, project, sha: required("sha"), output: required("output"), config, targets: configTargets(rawConfig), posedTargets: posedTargets(rawConfig),
+      repackPeers: hostedRepackPeers(rawConfig, config, overrides), progress: stderrProgress(), signal: ciInterrupt(), ...(timingsPath ? { timingsPath } : {}) });
+    if (webTargets) await writeStepOutputs(process.env, { cached: String(result.cached) });
+    output({ ok: true, ...result });
   } finally { await appendTimingsSummary().catch(() => false); }
 }
 

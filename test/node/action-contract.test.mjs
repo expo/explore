@@ -14,12 +14,14 @@ const baselineSource = await readFile(new URL("../../templates/explore-baseline.
 const baseline = parse(baselineSource);
 const compareSource = await readFile(new URL("../../templates/explore-compare.yml", import.meta.url), "utf8");
 const compare = parse(compareSource);
-const workflows = [review, baseline, compare];
+const webReviewSource = await readFile(new URL("../../templates/explore-web-review.yml", import.meta.url), "utf8");
+const webReview = parse(webReviewSource);
+const workflows = [review, baseline, compare, webReview];
 
-test("one review, one baseline and one compare template replace all duplicate CI entrypoints", async () => {
+test("one review, one web review, one baseline and one compare template replace all duplicate CI entrypoints", async () => {
   const names = (await readdir(new URL("../../templates/", import.meta.url))).filter(name => name.endsWith(".yml"));
-  assert.deepEqual(names.sort(), ["explore-baseline.yml", "explore-compare.yml", "explore-review.yml"]);
-  for (const source of [actionSource, reviewSource, baselineSource, compareSource]) {
+  assert.deepEqual(names.sort(), ["explore-baseline.yml", "explore-compare.yml", "explore-review.yml", "explore-web-review.yml"]);
+  for (const source of [actionSource, reviewSource, baselineSource, compareSource, webReviewSource]) {
     assert.doesNotMatch(source, /surface_manifest|surfaces\.json|runtime_probe|--keyless|KEYLESS|claude-code|agent_sandbox|report:export|report:comment/);
   }
   for (const removed of ["surface_manifest", "impact_plan", "runtime_probe_url", "keyless", "agent_sandbox", "bundle_id"]) {
@@ -42,6 +44,37 @@ test("Actions are immutable, have explicit permissions, and never persist checko
   assert.equal(review.jobs.capture.permissions["pull-requests"], "write");
   assert.equal(review.jobs.report.permissions["pull-requests"], "write");
   assert.doesNotMatch(JSON.stringify(review.jobs.report), /EXPO_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY/);
+  // Web review needs neither EXPO_TOKEN, ffmpeg, nor LLM model secrets, and bundles its static site inside the isolated publish job.
+  assert.doesNotMatch(webReviewSource, /EXPO_TOKEN|ffmpeg|OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_WORKSPACE_ID/);
+  assert.equal(webReview.jobs.resolve.outputs.pr, "${{ steps.pr.outputs.pr }}");
+  assert.deepEqual(webReview.jobs.capture.permissions, { contents: "read", actions: "read" });
+  assert.doesNotMatch(JSON.stringify(webReview.jobs.capture), /ci:pr|GITHUB_TOKEN|ci:bundle-site|npx --yes playwright/);
+  const webCheckouts = webReview.jobs.capture.steps.filter(step => step.uses?.startsWith("actions/checkout@"));
+  assert.deepEqual(webCheckouts.map(step => step.with.ref), ["${{ needs.resolve.outputs.base }}", "${{ needs.resolve.outputs.head }}"]);
+  const webPrStep = webReview.jobs.capture.steps.find(step => step.name === "Write resolved pull request metadata");
+  assert.ok(webPrStep, "capture job must write resolved PR metadata in its own step");
+  assert.equal(webPrStep.env.PULL_REQUEST, "${{ needs.resolve.outputs.pr }}");
+  assert.match(webPrStep.run, /printf '%s' "\$PULL_REQUEST" > "\$RUNNER_TEMP\/explore-pr\.json"/);
+  const webCaptureStep = webReview.jobs.capture.steps.find(step => step.id === "capture");
+  assert.equal(webCaptureStep.env.GITHUB_TOKEN, undefined);
+  assert.equal(webCaptureStep.env.PULL_REQUEST, undefined);
+  assert.equal(webReview.jobs.publish.permissions.pages, "write");
+  assert.equal(webReview.jobs.publish.permissions.contents, "write");
+  assert.equal(webReview.jobs.publish.permissions["pull-requests"], "write");
+  assert.equal(webReview.jobs.publish.concurrency.group, "explore-web-pages-publish");
+  assert.equal(webReview.jobs.publish.concurrency["cancel-in-progress"], false);
+  const browserInstall = webReview.jobs.capture.steps.find(step => step.run?.includes("playwright-core/cli.js"));
+  assert.match(browserInstall.run, /config:targets --project "app-head\/\$APP_PROJECT_DIR"/);
+  assert.ok(browserInstall.run.includes("jq -r '.webBrowsers[]'"));
+  assert.ok(browserInstall.run.includes('install --with-deps "${browsers[@]}"'));
+  assert.match(JSON.stringify(webReview.jobs.publish), /ci:bundle-site/);
+  const publishStep = webReview.jobs.publish.steps.find(step => step.run?.includes("ci:deploy-pages"));
+  assert.ok(publishStep, "publish job must call ci:deploy-pages");
+  assert.equal(publishStep.env.PR_NUMBER, "${{ needs.resolve.outputs.pr_number }}");
+  assert.equal(publishStep.env.EXPLORE_BASE_SHA, "${{ needs.resolve.outputs.base }}");
+  assert.equal(publishStep.env.EXPLORE_HEAD_SHA, "${{ needs.resolve.outputs.head }}");
+  assert.doesNotMatch(JSON.stringify(webReview.jobs.publish), /needs\.capture\.outputs/);
+  assert.match(publishStep.run, /--app-dir "\$APP_PROJECT_DIR"/);
 });
 
 test("CI and capture templates use Node 24 without skipping browser coverage or enabling privileged caches", async () => {
@@ -67,6 +100,14 @@ test("CI and capture templates use Node 24 without skipping browser coverage or 
   const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
   const artifactSuites = manifest.scripts["test:viewer:artifacts"].match(/test\/browser\/([a-z-]+)\.browser\.mjs/g).map(file => file.slice("test/browser/".length, -".browser.mjs".length));
   assert.deepEqual(ci.jobs["viewer-artifacts"].strategy.matrix.suite, artifactSuites);
+  // Unit shards provision headless Chromium only in the suites that launch it.
+  const browserSetup = await readFile(new URL("../helpers/web-test-browser.mjs", import.meta.url), "utf8");
+  assert.match(browserSetup, /process\.env\.GITHUB_ACTIONS === "true"/);
+  assert.match(browserSetup, /"install", "--only-shell", "chromium"/);
+  for (const suite of ["web-capture", "web-pipeline", "web-rendering", "web-gpu"]) {
+    const source = await readFile(new URL(`./${suite}.test.mjs`, import.meta.url), "utf8");
+    assert.match(source, /^import "\.\.\/helpers\/web-test-browser\.mjs";/m, suite);
+  }
   assert.deepEqual(ci.jobs.unit.strategy.matrix.shard, [1, 2, 3]);
   assert.equal(ci.jobs.unit.steps.at(-1).run, "node --test --test-shard=${{ matrix.shard }}/3 test/node/*.test.mjs");
   assert.ok(playwright.runs.steps.some(step => step.run === "npx playwright install --with-deps chromium"));
@@ -119,7 +160,7 @@ test("trusted tools retain native agent runtimes while omitting development depe
   const builds = [action.runs.steps.find(step => step.name === "Build the pinned Explore CLI"),
     ...workflows.flatMap(workflow => Object.values(workflow.jobs)
       .flatMap(job => job.steps.filter(step => step.name === "Install Explore")))];
-  assert.equal(builds.length, 12, "composite action, review targets/capture/report/deploy/failure, baseline targets/baseline, and compare targets/capture/report/deploy install the trusted tools");
+  assert.equal(builds.length, 15, "composite action, review targets/capture/report/deploy/failure, baseline targets/baseline, compare targets/capture/report/deploy, and web review resolve/capture/publish install the trusted tools");
   for (const step of builds) {
     const install = step.run.split("\n").find(line => /^\s*npm ci\b/.test(line));
     assert.ok(install, step.name);
@@ -176,7 +217,7 @@ test("provider secrets reach runtime capture without entering static verificatio
 test("optional Anthropic workspace selection reaches capture steps only", () => {
   assert.equal(action.inputs.anthropic_workspace_id.required, false);
   assert.equal(action.inputs.anthropic_workspace_id.default, "");
-  for (const workflow of workflows) {
+  for (const workflow of [review, baseline, compare]) {
     assert.equal(workflow.env?.ANTHROPIC_WORKSPACE_ID, undefined);
     for (const job of Object.values(workflow.jobs)) {
       assert.equal(job.env?.ANTHROPIC_WORKSPACE_ID, undefined);
@@ -468,4 +509,28 @@ test("the targets job lists the target ids and how many capture jobs run at once
     assert.deepEqual((await run(workflow, checkout, app + "capture:\n  maxSessions: 2\n" + five)).maxParallel, 2, "a starter plan's two");
     assert.deepEqual(await run(workflow, checkout, app), { targets: ["ios"], maxParallel: 1 });
   }
+});
+
+test("web baseline generation and restore are gated by the default branch's opt-in", () => {
+  const { resolve, capture, publish } = webReview.jobs;
+  assert.ok(Object.hasOwn(webReview.on, "push"));
+  assert.match(resolve.if, /github\.event\.repository\.default_branch/);
+  assert.match(resolve.steps.find(step => step.id === "config").with.ref, /github\.event\.repository\.default_branch/);
+  assert.match(resolve.steps.find(step => step.id === "policy").run, /\.baselineCache == true/);
+  const lookup = resolve.steps.find(step => step.id === "baseline");
+  assert.match(lookup.if, /steps\.policy\.outputs\.enabled == 'true'/);
+  assert.match(lookup.run, /ci:find-baseline --platform web/);
+  assert.equal(lookup.env.BASE_SHA, "${{ steps.pr.outputs.base }}");
+  assert.match(capture.if, /needs\.resolve\.outputs\.baseline_cache == 'true'/);
+  const restore = capture.steps.find(step => step.id === "restore");
+  assert.equal(restore.with["artifact-ids"], "${{ needs.resolve.outputs.baseline_id }}");
+  assert.equal(restore.with["run-id"], "${{ needs.resolve.outputs.baseline_run }}");
+  assert.equal(restore["continue-on-error"], true);
+  const run = capture.steps.find(step => step.id === "capture");
+  assert.match(run.env.EXPLORE_WEB_BASELINE, /steps\.restore\.outcome == 'success'/);
+  assert.match(run.run, /capture:baseline --platform web/);
+  const save = capture.steps.find(step => step.with?.name?.startsWith("explore-web-baseline-"));
+  assert.match(save.if, /github\.event_name == 'push'/);
+  assert.equal(save.with["retention-days"], 7);
+  assert.match(publish.if, /github\.event_name != 'push'/);
 });

@@ -15,8 +15,8 @@ export const ARTIFACT_LIMITS = {
 } as const;
 
 /** The workflow run attempt a report belongs to; `artifact` is GitHub's id of its ZIP when a link carries it. */
-export type ReportPlatform = "ios" | "android";
-export const REPORT_PLATFORMS: readonly ReportPlatform[] = ["ios", "android"];
+export type ReportPlatform = "ios" | "android" | "web";
+export const REPORT_PLATFORMS: readonly ReportPlatform[] = ["ios", "android", "web"];
 /**
  * `target` names the matrix job's report artifact (explore-review-<run>-<attempt>-<target>); absent for single-target
  * runs. For configs without targets it is the platform, as `?platform=` links name it.
@@ -76,8 +76,44 @@ export function previewAssetUrl(token: string, path: string): string {
   return `/p/${token}/${path}`;
 }
 
-/** The hosted preview's list of the targets it serves (`/p/<token>/reports.json`). */
+/**
+ * A self-contained static Explore site (GitHub Pages, a local folder): its `index.html` carries
+ * `<meta name="explore-static-site" content="1">`, and its reports sit beside it as plain files:
+ * `reports.json`, `manifest.json` (the default target), `targets/<target>.json`, and `assets/<sha256>.<ext>`.
+ */
+export function isStaticSiteDocument(): boolean {
+  if ((globalThis as { __EXPLORE_STATIC_SITE__?: boolean }).__EXPLORE_STATIC_SITE__ === true) return true;
+  return typeof document !== "undefined" && Boolean(document.querySelector('meta[name="explore-static-site"]'));
+}
+
+/** The directory a static site's page is in, whatever subpath it is served from: its files resolve against it. */
+export function staticSiteBaseUrl(page: URL): URL {
+  const base = new URL(page.href);
+  base.search = "";
+  base.hash = "";
+  base.pathname = base.pathname.replace(/\/index\.html?$/i, "/");
+  if (!base.pathname.endsWith("/")) base.pathname = `${base.pathname.slice(0, base.pathname.lastIndexOf("/") + 1)}`;
+  return base;
+}
+
+/** A static site's manifest: the default target's `manifest.json`, or `targets/<target>.json`. */
+export function staticManifestUrl(base: URL, target?: string): string {
+  return target ? new URL(`targets/${encodeURIComponent(target)}.json`, base).href : new URL("manifest.json", base).href;
+}
+
+/** A static site's asset, `assets/<sha256>.<ext>` beside its page. */
+export function staticAssetUrl(base: URL, path: string): string {
+  return new URL(path, base).href;
+}
+
+/** A static site's list of the targets it holds. */
+export function staticReportsUrl(base: URL): string {
+  return new URL("reports.json", base).href;
+}
+
+/** The hosted preview's (`/p/<token>/reports.json`) or static site's (`./reports.json`) list of the targets it serves. */
 export function previewReportsUrl(page: URL): string | undefined {
+  if (isStaticSiteDocument()) return staticReportsUrl(staticSiteBaseUrl(page));
   const match = PREVIEW_PATH.exec(page.pathname);
   return match ? `/p/${match[1]}/reports.json` : undefined;
 }
@@ -92,7 +128,7 @@ export function isReportTargetId(value: unknown): value is string {
  * targets did (and as the local report server and older Workers read it), `target=<id>` for any other.
  */
 export function targetQuery(id: string): string {
-  return `${id === "ios" || id === "android" ? "platform" : "target"}=${id}`;
+  return `${id === "ios" || id === "android" || id === "web" ? "platform" : "target"}=${id}`;
 }
 
 /**
@@ -102,7 +138,7 @@ export function targetQuery(id: string): string {
 export function reportTarget(page: URL): string | undefined {
   const values = [...page.searchParams.getAll("target"), ...page.searchParams.getAll("platform")];
   if (values.length === 0) return undefined;
-  if (values.length > 1 || !isReportTargetId(values[0])) throw new Error("This report link needs one target, such as ios or android.");
+  if (values.length > 1 || !isReportTargetId(values[0])) throw new Error("This report link needs one target, such as ios, android, or web.");
   return values[0];
 }
 

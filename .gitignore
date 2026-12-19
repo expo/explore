@@ -25,3 +25,10 @@ mcp.json
 # Retained local CI summaries are tracked; generated evidence remains local.
 test/ci/runs/*/artifacts/
 npm-shrinkwrap.json
+
+# Web fixture apps build and install locally; never commit their dependencies or output.
+test/fixtures/web-apps/**/node_modules/
+test/fixtures/web-apps/**/.next/
+test/fixtures/web-apps/**/dist/
+test/fixtures/web-apps/**/out/
+test/fixtures/web-apps/**/.expo/

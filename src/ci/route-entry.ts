@@ -3,7 +3,8 @@ import { discoverRoutes } from "../source/route-inventory.js";
 import { readSourceSnapshot } from "../source/dependency-graph.js";
 import { hasConcreteRoutePath } from "../capture/route-capture.js";
 import type { ExploreConfig } from "../config/explore-config.js";
-import { sourceRouteNames, type SourceRoute } from "../contracts/source-route.js";
+import type { SourceRoute } from "../contracts/source-route.js";
+import { sourceRouteIds, sourceRouteNames } from "../source/route-providers/route-id.js";
 import type { NavigationGraph } from "../contracts/navigation-graph.js";
 import { projectPrefix } from "./verified-plan.js";
 
@@ -50,7 +51,10 @@ export type RouteEntryReport = {
   unknownExcludedRoutes: string[];
 };
 
-type RouteEntryInput = Pick<ExploreConfig, "navigation" | "app" | "parameters" | "setup"> & { exploration?: Pick<ExploreConfig["exploration"], "exclude"> };
+type RouteEntryInput = Pick<ExploreConfig, "navigation" | "app" | "parameters" | "setup"> & {
+  exploration?: Pick<ExploreConfig["exploration"], "exclude">;
+  web?: Pick<NonNullable<ExploreConfig["web"]>, "routes">;
+};
 
 const LAYOUT_FILE = /(?:^|\/)_layout\.[cm]?[jt]sx?$/;
 
@@ -61,8 +65,9 @@ function expoPattern(logicalPath: string): string {
 }
 
 function missingParameters(route: SourceRoute): string[] {
-  if (route.provider === "expo-router") {
-    return [...(route.path ?? route.route).matchAll(/\[(?:\.\.\.)?([^\]]+)\]/g)].map(match => match[1]!);
+  if (route.provider === "expo-router" || route.provider === "nextjs-app" || route.provider === "nextjs-pages") {
+    const bracketParams = [...(route.path ?? route.route).matchAll(/\[(?:\.\.\.)?([^\]]+)\]/g)].map(match => match[1]!);
+    if (bracketParams.length) return bracketParams;
   }
   return Object.entries(route.pathParameters ?? {})
     .filter(([name, kind]) => kind === "required" && route.parameters?.[name] === undefined).map(([name]) => name);
@@ -93,6 +98,7 @@ export function readSearchParameters(source: string): { names: string[]; opaque:
 }
 
 function linkPath(url: string): string | undefined {
+  if (url.startsWith("/") && !url.startsWith("//")) return url.split(/[?#]/)[0] || "/";
   try {
     const parsed = new URL(url);
     return `/${[parsed.host, ...parsed.pathname.split("/")].filter(Boolean).join("/")}`;
@@ -107,14 +113,16 @@ export function summarizeRouteEntry(routes: readonly SourceRoute[], navigation: 
   const opened = new Set(setup.flatMap(action => action.action === "open" ? [linkPath(action.url)].filter((path): path is string => !!path) : []));
   const required = new Set(setup.flatMap(action => action.requiresRoute ? [action.requiresRoute] : []));
   const exclude = new Set(config.exploration?.exclude ?? []);
-  const known = new Set(routes.flatMap(sourceRouteNames));
+  const known = new Set<string>();
   const keys = new Set<string>();
   const entries = routes.map((route): RouteEntry => {
     const pattern = route.provider === "expo-router" ? expoPattern(route.logicalPath) : route.logicalPath;
-    for (const key of [route.id, route.logicalPath, pattern, ...(route.provider === "react-navigation" ? [route.route] : [])]) keys.add(key);
+    const names = sourceRouteNames(route);
+    for (const name of names) known.add(name);
+    for (const key of [...sourceRouteIds(route), route.logicalPath, pattern, ...(route.provider === "react-navigation" ? [route.route] : [])]) keys.add(key);
     const missing = missingParameters(route);
     const status: RouteEntryStatus = route.kind === "redirect" ? "redirect"
-      : hasConcreteRoutePath(route) && config.app.scheme ? "ready"
+      : hasConcreteRoutePath(route) && (config.app.platform === "web" || config.app.scheme) ? "ready"
       : missing.length ? "needs-parameters" : "no-link";
     const guards = navigation.edges
       .filter(edge => edge.from === route.id && (edge.kind === "redirect" || edge.kind === "replace" && LAYOUT_FILE.test(edge.sourceFile)))
@@ -128,8 +136,8 @@ export function summarizeRouteEntry(routes: readonly SourceRoute[], navigation: 
       parameterKey: pattern, missingParameters: missing, guards: [...new Map(guards.map(guard => [JSON.stringify(guard), guard])).values()],
       searchParameters: { unset: (search?.names ?? []).filter(name => !pathNames.has(name) && !configured.has(name)),
         opaque: !!search?.opaque && ![...configured].some(name => !pathNames.has(name)) },
-      openedBySetup: sourceRouteNames(route).some(name => required.has(name)) || !!path && opened.has(path),
-      excluded: sourceRouteNames(route).some(name => exclude.has(name)) };
+      openedBySetup: names.some(name => required.has(name)) || !!path && opened.has(path),
+      excluded: names.some(name => exclude.has(name)) };
   });
   return {
     provider: routes[0]?.provider ?? null,
@@ -154,6 +162,7 @@ export function readRouteEntry(project: string, config: RouteEntryInput): RouteE
     ...(config.navigation.entry ? { entry: config.navigation.entry } : {}),
     ...(config.app.scheme ? { scheme: config.app.scheme } : {}),
     ...(config.parameters ? { parameters: config.parameters } : {}),
+    ...(config.web?.routes ? { routes: config.web.routes } : {}),
     platform: config.app.platform,
   });
   return { commit, diagnostics: inventory.diagnostics, ...summarizeRouteEntry(inventory.routes, inventory.navigation, config, files) };

@@ -6,8 +6,9 @@ export const QUERY_CONTRACT = "expo.explore.query.v1" as const;
 export const BUILD_CATALOG_CONTRACT = "expo.explore.build-catalog.v1" as const;
 export const BUILD_COMPARISON_CONTRACT = "expo.explore.build-comparison.v1" as const;
 
-export type Platform = "ios" | "android";
-export type Controller = "agent-device" | "argent";
+export type MobilePlatform = "ios" | "android";
+export type Platform = MobilePlatform | "web";
+export type Controller = "agent-device" | "argent" | "playwright";
 export type RunStatus = "draft" | "exploring" | "complete" | "partial" | "failed";
 export type ElementRole =
   | "button"
@@ -60,12 +61,21 @@ export type BuildProvenance = {
   number?: string;
   hash?: string;
   gitCommit?: string;
-  source?: "local" | "eas" | "store" | "unknown";
+  source?: "local" | "eas" | "store" | "web" | "unknown";
+};
+
+export type ViewportSpec = {
+  width: number;
+  height: number;
+  deviceScaleFactor?: number;
+  isMobile?: boolean;
 };
 
 export type RunEnvironment = {
   deviceModel?: string;
   osVersion?: string;
+  browser?: string;
+  viewport?: ViewportSpec;
   locale?: string;
   orientation?: "portrait" | "landscape";
   colorScheme?: "light" | "dark" | "system";

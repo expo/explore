@@ -23,6 +23,8 @@ const aliases: Record<string, string> = {
   "ci publish": "ci:publish",
   "ci failure": "ci:failure",
   "ci deploy": "ci:deploy",
+  "ci bundle-site": "ci:bundle-site",
+  "ci deploy-pages": "ci:deploy-pages",
   "config platforms": "config:platforms",
   "config targets": "config:targets",
 };
@@ -33,7 +35,7 @@ const shortNames: Record<string, string> = { capture: "capture:review" };
 const first = argv[0] ?? "help";
 const pair = `${first} ${argv[1] ?? ""}`.trim();
 export const command = aliases[pair] ?? shortNames[first] ?? first;
-export const resultContract = ["source:verify", "capture:review", "capture:baseline", "ci:report", "ci:publish", "ci:failure", "ci:deploy", "ci:pr", "ci:find-baseline", "ci:compare-refs", "ci:after-capture", "config:platforms", "config:targets", "explore:binary", "explore:session", "report:upload", "reports"].includes(command)
+export const resultContract = ["source:verify", "capture:review", "capture:baseline", "ci:report", "ci:publish", "ci:failure", "ci:deploy", "ci:bundle-site", "ci:deploy-pages", "ci:pr", "ci:find-baseline", "ci:compare-refs", "ci:after-capture", "config:platforms", "config:targets", "explore:binary", "explore:session", "report:upload", "reports"].includes(command)
   ? "explore.result" : QUERY_CONTRACT;
 const commandArgCount = aliases[pair] ? 2 : 1;
 const args = argv.slice(commandArgCount);
@@ -100,6 +102,8 @@ const flagKinds: Record<string, Record<string, "value" | "boolean">> = {
   "ci:publish": { input:"value", "artifact-url":"value", target:"value", platform:"value", inputs:"value" },
   "ci:failure": { pr:"value", head:"value", base:"value", diagnostics:"value", target:"value", platform:"value" },
   "ci:deploy": { input:"value", report:"value", "artifact-url":"value", target:"value", platform:"value", inputs:"value", reports:"value" },
+  "ci:bundle-site": { inputs:"value", input:"value", output:"value", title:"value", "viewer-root":"value" },
+  "ci:deploy-pages": { repo:"value", "app-dir":"value", config:"value", site:"value", inputs:"value", input:"value", slug:"value", branch:"value", "path-prefix":"value", "artifact-url":"value", "dry-run":"boolean", "no-push":"boolean" },
   "ci:pr": { pr:"value", output:"value", "app-dir":"value", config:"value" },
   "ci:find-baseline": { sha:"value", target:"value", platform:"value" },
   "ci:compare-refs": { project:"value", base:"value", head:"value", title:"value", output:"value" },

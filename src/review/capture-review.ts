@@ -1,4 +1,4 @@
-import type { RunTarget } from "../types.js";
+import type { Platform, RunTarget, ViewportSpec } from "../types.js";
 import { appearancePairs, bundleColorSchemes, failedPassOutcome, routeIdOfScreen } from "../capture/appearance.js";
 import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
@@ -266,10 +266,12 @@ export type CaptureReviewOptions = {
   /** Resolved app identity for the reviewer header; recorded verbatim, never inferred. */
   app?: { version?: string; buildNumber?: string };
   /** The platforms config.yaml captures (this report's platform among them), when more than one. */
-  platforms?: Array<"ios" | "android">;
+  platforms?: Array<Platform>;
   /** The target this report captures, and every target config.yaml captures (this one among them), when more than one. */
   target?: RunTarget;
   targets?: RunTarget[];
+  /** Browser viewport metadata for web targets. */
+  viewport?: ViewportSpec;
   /**
    * The system-drawn areas the verdict left out of each screenshot; absent, the platform's bands, as the assessment's
    * default. A bundle does not record a foldable's pose, so its panel is not guessed here.
@@ -312,12 +314,13 @@ async function constructCaptureReview(options: CaptureReviewOptions, store: Scre
     runId: options.runId, runAttempt: options.runAttempt,
     ...(plan.navigation ? { navigation: plan.navigation } : {}),
     runtime: { projectId: head.bundle.easProjectId ?? "", buildId: head.bundle.easBuildId ?? "", gitCommit: plan.headSha,
-      platform: head.bundle.platform ?? "ios", ...(head.bundle.controller === "argent" ? { controller: "argent" as const } : {}), statusBarBandPercent: statusBarBandPercent(head.bundle.platform),
+      platform: head.bundle.platform ?? "ios", ...(head.bundle.controller ? { controller: head.bundle.controller } : {}), statusBarBandPercent: statusBarBandPercent(head.bundle.platform),
       ...(homeIndicatorBandPercent(head.bundle.platform) > 0 ? { homeIndicatorBandPercent: homeIndicatorBandPercent(head.bundle.platform) } : {}),
       systemRegions: (options.systemRegions ?? systemRegions({ platform: head.bundle.platform })).map((area) => ({ ...area })),
       ...(options.platforms && options.platforms.length > 1 ? { platforms: [...options.platforms] } : {}),
       ...(options.target ? { target: { ...options.target } } : {}),
       ...(options.targets && options.targets.length > 1 ? { targets: options.targets.map(target => ({ ...target })) } : {}),
+      ...(options.viewport ? { viewport: { ...options.viewport } } : {}),
       ...(colorSchemes.length > 1 ? { colorSchemes: [...colorSchemes] } : {}),
       ...(head.bundle.runtimeProfile ? { device: { model: head.bundle.runtimeProfile.deviceModel, osVersion: head.bundle.runtimeProfile.osVersion } } : {}),
       ...(head.bundle.appName?.trim() ? { appName: head.bundle.appName.trim() } : {}),
