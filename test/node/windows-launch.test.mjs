@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import test from "node:test";
 import { defaultRunner, runAgentControllerCommand } from "../../dist/capture/controller.js";
+import { deployExplorationReport, deployFixturePreview, zipReportDirectory } from "../../dist/report/preview-deploy.js";
 import { agentDeviceLauncher, controllerDirectory } from "../../dist/shared/controller-cache.js";
 import { easCliPath } from "../../dist/shared/package-paths.js";
 
@@ -43,4 +44,28 @@ test("the agent-device command reaches the cached release with every argument an
   const expected = { args: ARGS, cache: environment.EXPLORE_CONTROLLER_CACHE, registry: environment.EXPLORE_NPM_REGISTRY };
   assert.deepEqual(JSON.parse(defaultRunner(request).stdout), expected);
   assert.deepEqual(JSON.parse((await runAgentControllerCommand(request, AbortSignal.timeout(30_000))).stdout), expected);
+});
+
+test("report uploads check the saved EAS login when Windows provides USERPROFILE without HOME", async t => {
+  const root = await mkdtemp(join(tmpdir(), "explore profile-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const exportPath = join(root, "export"), reportPath = join(root, "report"), zipPath = join(root, "report.zip");
+  await mkdir(join(exportPath, "client/viewer"), { recursive: true });
+  await mkdir(join(exportPath, "server/_expo"), { recursive: true });
+  await writeFile(join(exportPath, "client/viewer/index.html"), "<!doctype html>");
+  await writeFile(join(exportPath, "server/_expo/routes.json"), "{}");
+  await mkdir(reportPath);
+  await writeFile(join(reportPath, "exploration.json"), JSON.stringify({ kind: "explore.exploration-report", map: { screens: [] } }));
+  await writeFile(zipPath, await zipReportDirectory(reportPath));
+
+  const calls = [];
+  const run = (node, [entry, command], { env }) => {
+    calls.push([node, entry, command, env.USERPROFILE]);
+    if (command === "whoami") return { status: 0, stdout: "example-user\r\nuser@example.com\r\n", stderr: "" };
+    return { status: 1, stdout: "", stderr: "Stop before creating the project" };
+  };
+  const options = { environment: { USERPROFILE: root }, project: "example-app", exportPath, run };
+  await assert.rejects(deployExplorationReport({ ...options, reportPath }), { code: "PREVIEW_PROJECT_FAILED" });
+  await assert.rejects(deployFixturePreview({ ...options, alias: "preview", reports: [{ platform: "ios", zipPath }] }), { code: "PREVIEW_PROJECT_FAILED" });
+  assert.deepEqual(calls, ["whoami", "init", "whoami", "init"].map(command => [process.execPath, easCliPath(), command, root]));
 });

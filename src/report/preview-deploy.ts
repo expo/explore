@@ -632,10 +632,15 @@ export type ExplorationDeployOptions = {
   token?: string;
 };
 
+/** EAS reads saved logins under the user's home directory. Windows supplies USERPROFILE. */
+function canCheckExpoLogin(environment: NodeJS.ProcessEnv): boolean {
+  return Boolean(environment.EXPO_TOKEN?.trim() || environment.EXPO_SESSION_SECRET?.trim() || environment.HOME || environment.USERPROFILE);
+}
+
 /** Host a standalone exploration report: no pull request, no GitHub token, the same sealed ZIP and token-gated Viewer as PR previews. */
 export async function deployExplorationReport(options: ExplorationDeployOptions): Promise<HostedDeployment & { reportSha256: string; reportBytes: number }> {
   const environment = options.environment ?? process.env;
-  if (!environment.EXPO_TOKEN?.trim() && !environment.EXPO_SESSION_SECRET?.trim() && !environment.HOME) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight",
+  if (!canCheckExpoLogin(environment)) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight",
     message: "An Expo Services login is required to host the report", nextAction: "Run `eas login` or set EXPO_TOKEN, then rerun with --upload." });
   if (!/^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$/.test(options.project)) throw previewError("PREVIEW_PROJECT_INVALID", `Invalid Expo Services project slug: ${options.project}`, "Pass --project as a lowercase slug such as expo-explore.");
   if (options.alias !== undefined && !HOSTING_ALIAS.test(options.alias)) throw previewError("PREVIEW_ALIAS_INVALID", `Invalid Expo Hosting alias: ${options.alias}`, "Pass --alias as a lowercase slug such as bluesky.");
@@ -697,7 +702,7 @@ export const FIXTURE_ALIAS_WAIT_MS = 20_000;
  */
 export async function deployFixturePreview(options: FixturePreviewOptions): Promise<HostedDeployment> {
   const environment = options.environment ?? process.env;
-  if (!environment.EXPO_TOKEN?.trim() && !environment.EXPO_SESSION_SECRET?.trim() && !environment.HOME) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight",
+  if (!canCheckExpoLogin(environment)) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight",
     message: "An Expo Services login is required to deploy the Viewer preview", nextAction: "Run `eas login` or set EXPO_TOKEN." });
   if (!HOSTING_ALIAS.test(options.alias)) throw previewError("PREVIEW_ALIAS_INVALID", `Invalid Expo Hosting alias: ${options.alias}`, "Pass --alias as a lowercase slug such as pr-123.");
   if (options.token !== undefined && !HOSTED_TOKEN.test(options.token)) throw previewError("PREVIEW_TOKEN_INVALID", "The preview token must be 32 characters of a-z and 2-7.", "Pass the /p/<token> segment of the previous preview link, or none for a new one.");
