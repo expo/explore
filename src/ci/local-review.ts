@@ -18,13 +18,14 @@ import type { CommandRunner } from "../capture/run.js";
 import { isSafeBranchRef, type LocalReviewPresentation, type PullRequestSidePresentation } from "../contracts/review.js";
 import { exportCiReport, readCiReportInput } from "../report/artifact.js";
 import { reviewChangeCount, reviewDevice, type PublicCommentState } from "../report/pr-comment-body.js";
+import { easWhoami } from "../shared/eas-cli.js";
 import { zipReportDirectory } from "../report/preview-deploy.js";
 import { CiError, serializeCiError, toCiError, type CiErrorData } from "../shared/ci-errors.js";
 import { defaultRunner } from "../capture/controller.js";
 import { sweepLocalCaptures } from "../capture/local-registry.js";
 import { abandonSharedBuilds } from "../capture/shared-build.js";
 import { exploreCacheRoot } from "../shared/cache-root.js";
-import { packageBin } from "../shared/package-paths.js";
+import { easCliPath } from "../shared/package-paths.js";
 import { silentProgress, type Progress } from "../shared/progress.js";
 import { maxParallelTargets } from "./session-plan.js";
 
@@ -333,7 +334,7 @@ function stopHint(id: string): string {
  * local login, local simulators by deleting them, and local emulators by killing them.
  */
 export async function stopRecordedSessions(outputs: string[], environment: NodeJS.ProcessEnv, runner: (args: string[]) => { status: number | null } =
-  args => spawnSync(packageBin("eas-cli", "eas"), args, { env: environment, encoding: "utf8", timeout: 120_000 }), quiet = false,
+  args => spawnSync(process.execPath, [easCliPath(), ...args], { env: environment, encoding: "utf8", timeout: 120_000 }), quiet = false,
   simctl: (args: string[]) => { status: number | null } = args => spawnSync("xcrun", ["simctl", ...args], { env: environment, encoding: "utf8", timeout: 120_000 }),
   adb: (args: string[]) => { status: number | null } = args => spawnSync(androidTools(environment).adb, args, { env: environment, encoding: "utf8", timeout: 60_000 })): Promise<string[]> {
   const stopped: string[] = [];
@@ -474,8 +475,8 @@ export async function runLocalReview(options: LocalReviewOptions): Promise<Local
     const hasMobileTarget = targets.some(target => target.platform !== "web");
     const useLocalEasSession = !environment.EXPO_TOKEN?.trim();
     if (hasMobileTarget && useLocalEasSession && !options.runner) {
-      const whoami = spawnSync(packageBin("eas-cli", "eas"), ["whoami"], { cwd: projects.head, env: environment, encoding: "utf8", timeout: 60_000 });
-      if (whoami.status !== 0) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight", message: "You are not logged in to Expo Services.",
+      const whoami = easWhoami(() => spawnSync(process.execPath, [easCliPath(), "whoami"], { cwd: projects.head, env: environment, encoding: "utf8", timeout: 60_000 }), "preflight");
+      if (whoami === null) throw new CiError({ code: "EXPO_LOGIN_REQUIRED", stage: "preflight", message: "You are not logged in to Expo Services.",
         nextAction: "Run eas login (or set EXPO_TOKEN), then rerun." });
     }
     const subscription = rawConfig.mode === "agent" && rawConfig.agent !== undefined && !environment[AGENT_PROVIDERS[rawConfig.agent.provider].secret]?.trim();

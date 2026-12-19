@@ -167,13 +167,14 @@ test("doctor explains a missing config and a directory that is not an Expo app",
   assert.deepEqual(codes(await runDoctor(offline(root))), ["APP_NOT_EXPO"]);
 });
 
-function easRun({ signedIn = true, available = true, variables = "" } = {}) {
+function easRun({ signedIn = true, available = true, variables = "", failure } = {}) {
   const calls = [];
   const run = (command, args) => {
-    calls.push([command.split("/").at(-1), ...args]);
-    if (!command.endsWith("/eas")) return { status: 0, stdout: "", stderr: "" };
-    switch (args[0]) {
-      case "whoami": return signedIn ? { status: 0, stdout: "example-user\n", stderr: "" } : { status: 1, stdout: "", stderr: "Not logged in" };
+    if (command !== process.execPath) return { status: 0, stdout: "", stderr: "" };
+    assert.ok(args[0].endsWith(join("eas-cli", "bin", "run")));
+    calls.push(args);
+    switch (args[1]) {
+      case "whoami": return failure ?? (signedIn ? { status: 0, stdout: "example-user\n", stderr: "" } : { status: 1, stdout: "", stderr: "Not logged in" });
       case "project:info": return { status: 0, stdout: "fullName  @example/app\n", stderr: "" };
       case "simulator:availability": return { status: 0, stdout: JSON.stringify({ available }), stderr: "" };
       case "config": return { status: 0, stderr: "", stdout: JSON.stringify({
@@ -194,6 +195,15 @@ test("online checks stop at the Expo login and otherwise report simulator access
   assert.equal(check(report, "eas-login")[0].code, "EAS_NOT_AUTHENTICATED");
   assert.deepEqual(check(report, "eas-simulator"), []);
   assert.ok(!signedOut.calls.some(call => call[1] === "project:info"));
+
+  for (const failure of [{ status: null, stdout: "", stderr: "spawn ENOENT private-value" }, { status: 1, stdout: "", stderr: "SyntaxError: private-value" }]) {
+    const broken = easRun({ failure });
+    const failed = await runDoctor({ project: root, github: false, run: broken.run });
+    assert.equal(check(failed, "eas-cli")[0].code, "EAS_WHOAMI_FAILED");
+    assert.deepEqual(check(failed, "eas-login"), []);
+    assert.doesNotMatch(JSON.stringify(failed), /private-value/);
+    assert.deepEqual(broken.calls.map(call => call[1]), ["whoami"]);
+  }
 
   const blocked = await runDoctor({ project: root, github: false,
     run: easRun({ available: false, variables: "API_KEY=***** (This is a secret env variable that can only be accessed on EAS builder and can't be read in any UI. Learn more.)\nPUBLIC_URL=https://example.com\n" }).run });

@@ -1,4 +1,5 @@
 import { spawnSync, spawn } from "node:child_process";
+import { toolInvocation, toolPath } from "../shared/tool-command.js";
 import { CiError } from "../shared/ci-errors.js";
 import { CONTROLLER_SESSION, isRecord, captureError, parseJson } from "./common.js";
 import type { CommandRequest, CommandResult } from "./run.js";
@@ -6,9 +7,10 @@ import type { CommandRequest, CommandResult } from "./run.js";
 export const MAX_ACCESSIBILITY_EVIDENCE_BYTES = 5 * 1024 * 1024;
 
 export function defaultRunner(request: CommandRequest): CommandResult {
-  const result = spawnSync(request.command, request.args, {
+  const launch = toolInvocation(request.command, request.args, request.environment);
+  const result = spawnSync(launch.command, launch.args, {
     cwd: request.cwd,
-    env: request.environment,
+    env: launch.environment,
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024,
     ...(request.timeoutMs ? { timeout: request.timeoutMs } : {}),
@@ -29,7 +31,7 @@ export function commandOutcome(request: CommandRequest, result: { status: number
     const subcommand = typeof request.args[0] === "string" ? ` ${request.args[0]}` : "";
     const detail = failureDetail(`${result.stderr}\n${result.stdout}`);
     throw new Error(
-      `${request.command}${subcommand} exited with status ${result.status ?? "unknown"}`
+      `${toolPath(request.command)}${subcommand} exited with status ${result.status ?? "unknown"}`
         + (detail ? `: ${detail}` : ""),
     );
   }
@@ -40,7 +42,8 @@ export function commandOutcome(request: CommandRequest, result: { status: number
 export async function runAgentControllerCommand(request: CommandRequest, signal: AbortSignal): Promise<CommandResult> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn(request.command, request.args, { cwd: request.cwd, env: request.environment, stdio: ["ignore", "pipe", "pipe"] });
+    const launch = toolInvocation(request.command, request.args, request.environment);
+    const child = spawn(launch.command, launch.args, { cwd: request.cwd, env: launch.environment, stdio: ["ignore", "pipe", "pipe"] });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let bytes = 0, failure: unknown, kill: ReturnType<typeof setTimeout> | undefined;
     const stop = (error: unknown) => {

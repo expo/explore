@@ -17,6 +17,14 @@ import { writeCaptureObserverPackages } from './capture-observer-fixture.mjs';
  * real agent-device that compares screenshots is cached.
  */
 
+export function toolName(command) {
+  if (typeof command === 'string') return basename(command);
+  if (command.entry.endsWith(join('eas-cli', 'bin', 'run'))) return 'eas';
+  if (command.entry.endsWith(join('repack-app', 'bin', 'cli.js'))) return 'repack-app';
+  if (basename(command.entry) === 'controller-launcher.js') return command.args[0];
+  throw new Error(`Unexpected tool entry: ${command.entry}`);
+}
+
 export const PROJECT_ID = '00000000-0000-4000-8000-000000000001';
 export const HEADER = '# Do not commit this file.\n# Do not modify these values manually. They are managed by eas-cli.\n# It holds configuration only for the current simulator session.\n\n';
 export const page = text => `export default function Screen(){return <Text>${text}</Text>;}`;
@@ -130,10 +138,11 @@ const Navigation=createStaticNavigation(Root); export default function App(){ret
   const sleep = milliseconds => { clockMs += milliseconds; };
   const runner = request => {
     requests.push(request);
-    if (/^agent-device(-|$)/.test(basename(request.command))) clockMs += 600;
+    const tool = toolName(request.command);
+    if (tool === 'agent-device') clockMs += 600;
     if (request.command === 'git') { const result = spawnSync('git', request.args, { cwd: request.cwd, encoding: 'utf8', env: request.environment }); assert.equal(result.status, 0); return { stdout: result.stdout, stderr: result.stderr }; }
     const command = request.args[0];
-    if (basename(request.command) === 'eas') {
+    if (tool === 'eas') {
       if (command === 'config') {
         const declared = JSON.parse(readFileSync(join(request.cwd, 'app.json'), 'utf8')).expo.userInterfaceStyle;
         return json({ buildProfile: { simulator: true, distribution: 'internal', environment: 'preview', env: {} }, appConfig: { name: 'Example', slug: 'example', owner: 'acme', scheme: 'sample',
@@ -177,14 +186,14 @@ const Navigation=createStaticNavigation(Root); export default function App(){ret
       // The session's serve-sim offers no simulator:control actions, so the capture falls back to the controller's own.
       if (command === 'simulator:control' && request.args.includes('--list')) return json({});
     }
-    if (basename(request.command) === 'repack-app') {
+    if (tool === 'repack-app') {
       repackedSha = git(request.cwd, 'rev-parse', 'HEAD');
       assert.ok(request.environment.EXPO_OVERRIDE_METRO_CONFIG, 'fresh and reused native builds must include the automatic observer');
       const output = value(request, '--output');
       if (platform === 'android') writeFileSync(output, `repacked-${repackedSha}`); else { mkdirSync(output); writeFileSync(join(output, 'build-id'), `repacked-${repackedSha}`); }
       return { stdout: '', stderr: '' };
     }
-    if (/^agent-device(-|$)/.test(basename(request.command))) {
+    if (tool === 'agent-device') {
       // Base and head capture in parallel, each on its own simulator: a request names its session in the daemon URL,
       // so the route, appearance and build it sees are that session's, not whichever session started last.
       const device = sessions.get(/\/([^/]+)$/.exec(request.environment?.AGENT_DEVICE_DAEMON_BASE_URL ?? '')?.[1]) ?? sessions.get(currentSession) ?? idleDevice;

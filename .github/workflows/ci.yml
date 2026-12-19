@@ -26,6 +26,15 @@ jobs:
       - run: npm run build
       - run: node --test --test-shard=${{ matrix.shard }}/3 test/node/*.test.mjs
 
+  windows:
+    name: Windows launch
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      - run: npm run build:cli
+      - run: node --test test/node/windows-launch.test.mjs test/node/eas-launch.test.mjs
+
   typecheck:
     name: Typecheck and pack
     runs-on: ubuntu-latest

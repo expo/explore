@@ -1,3 +1,4 @@
+import { toolInvocation, toolPath, type ToolCommand } from "../shared/tool-command.js";
 import { execFile } from "node:child_process";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -120,7 +121,7 @@ export async function diffScreenshots(options: {
   currentPath: string;
   threshold?: number;
   timeoutMs?: number;
-  command: string;
+  command: ToolCommand;
 }): Promise<ScreenshotDiffMeasurement> {
   const threshold = options.threshold ?? 0.1;
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
@@ -130,31 +131,20 @@ export async function diffScreenshots(options: {
     canonicalPng(options.baselinePath),
     canonicalPng(options.currentPath),
   ]);
-  if (
-    !options.command
-    || !isAbsolute(options.command)
-    || /[\u0000-\u001f\u007f]/.test(options.command)
-  ) throw new Error("agent-device command must be an absolute path");
+  const entry = options.command && toolPath(options.command);
+  if (!entry || !isAbsolute(entry) || /[\u0000-\u001f\u007f]/.test(entry)) throw new Error("agent-device command must be an absolute path");
+  const launch = toolInvocation(options.command,
+    ["--json", "diff", "screenshot", "--baseline", baselinePath, currentPath, "--threshold", String(threshold)],
+    { PATH: process.env.PATH });
   const result = await new Promise<{ error: (Error & { code?: unknown }) | null; stdout: string; stderr: string }>(resolve => {
     execFile(
-      options.command,
-      [
-        "--json",
-        "diff",
-        "screenshot",
-        "--baseline",
-        baselinePath,
-        currentPath,
-        "--threshold",
-        String(threshold),
-      ],
+      launch.command,
+      launch.args,
       {
         encoding: "utf8",
         shell: false,
         timeout: options.timeoutMs ?? 60_000,
-        env: {
-          PATH: process.env.PATH,
-        },
+        env: launch.environment,
         maxBuffer: 4 * 1024 * 1024,
       },
       (error, stdout, stderr) => resolve({ error, stdout, stderr }),

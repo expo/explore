@@ -36,7 +36,7 @@ import { CiError, environmentSecrets, serializeCiError, toCiError } from "../sha
 import type { SourceCapturePlan } from "../source/capture-plan.js";
 import { createSourceChangeSummaries } from "../source/change-summary.js";
 import { assertNoCaptureHealthIssues, capturedEvidenceInDoubt, partitionCaptureHealthIssues, renderCaptureIssueAnnotation, renderComparisonDiagnosticAnnotation, renderNotesUnavailableAnnotation, renderReviewGapAnnotation, sortedCaptureHealthIssues } from "../capture/health.js";
-import { EXPLORE_PACKAGE, EXPLORE_VERSION, packageBin } from "../shared/package-paths.js";
+import { EXPLORE_PACKAGE, EXPLORE_VERSION, easCliPath, packageFile } from "../shared/package-paths.js";
 import { agentDeviceLauncher, ensureArgentToolServer, ensureController } from "../shared/controller-cache.js";
 import { canonicalJson } from "../shared/canonical-json.js";
 import { silentProgress, type Progress } from "../shared/progress.js";
@@ -86,7 +86,8 @@ function captureOptions(config: ExploreConfig, environment: NodeJS.ProcessEnv, r
     maxScreens: 5000, maxActions: config.capture.maxActions, maxDurationMinutes: config.capture.maxMinutes,
     setup: config.setup ?? [], forceFreshBuild: false, confirmExternalRun: true, confirmTrustedSource: true, repack: captureRepack(config), appearance: config.capture.appearance, launch: config.capture.launch, reset: config.capture.reset, unattributed: config.capture.unattributed, ...(config.capture.readinessSeconds !== undefined ? { readinessSeconds: config.capture.readinessSeconds } : {}), ...(controller ? { controller } : {}),
     ...(config.capture.simulator ? { simulator: config.capture.simulator } : {}),
-    environment, ...(runner ? { runner } : {}), easCommand: packageBin("eas-cli", "eas"), agentDeviceCommand: agentDeviceLauncher(environment), repackCommand: packageBin("@expo/repack-app", "repack-app") };
+    environment, ...(runner ? { runner } : {}),
+    easCommand: { entry: easCliPath() }, agentDeviceCommand: agentDeviceLauncher(environment), repackCommand: { entry: packageFile("@expo/repack-app", "bin/cli.js") } };
 }
 /**
  * The hosted repack this capture shares with the other matrix jobs of its GitHub run attempt (RepackShare): only inside
@@ -120,13 +121,14 @@ async function prefetchControllers(config: ExploreConfig, environment: NodeJS.Pr
  * app config comes from `eas config` in a child process, as the capture reads it, with the capture's restricted
  * environment: never evaluated in this process, which holds the review's secrets. Unknown: undefined.
  */
-async function expectedColorSchemes(config: ExploreConfig, project: string, environment: NodeJS.ProcessEnv, easCommand: string): Promise<ColorScheme[] | undefined> {
+async function expectedColorSchemes(config: ExploreConfig, project: string, environment: NodeJS.ProcessEnv, easCommand?: string): Promise<ColorScheme[] | undefined> {
   // Argent switches the appearance only through serve-sim on an iOS Expo Simulators session; elsewhere it captures one.
   if (config.capture.controller === "argent" && config.capture.simulator !== "local" && config.app.platform !== "ios") return undefined;
   if (config.capture.appearance !== "auto") return resolveColorSchemes(config.capture.appearance, undefined, config.app.platform);
   const easEnvironment = { ...baseEnvironment(environment), ...(environment.EXPO_TOKEN ? { EXPO_TOKEN: environment.EXPO_TOKEN } : {}) };
   try {
-    const { stdout } = await execFileAsync(easCommand, ["config", "--platform", config.app.platform, "--profile", config.app.easProfile, "--json", "--non-interactive"],
+    const args = ["config", "--platform", config.app.platform, "--profile", config.app.easProfile, "--json", "--non-interactive"];
+    const { stdout } = await execFileAsync(easCommand ?? process.execPath, easCommand ? args : [easCliPath(), ...args],
       { cwd: project, env: easEnvironment, timeout: 5 * 60_000, maxBuffer: 16 * 1024 * 1024 });
     const app = (JSON.parse(stdout) as { appConfig?: Record<string, unknown> }).appConfig;
     return app && typeof app === "object" ? resolveColorSchemes("auto", app, config.app.platform) : undefined;
@@ -234,7 +236,7 @@ export async function sideAppearancePasses(config: ExploreConfig, environment: N
   const plan = (schemes: readonly ColorScheme[]) => planSideSessions({ share: input.share, sides: input.sides, routes: input.routes, schemes,
     ...(config.capture.launch === "off" ? { launchSeconds: 0 } : {}) }).passes;
   if (plan(["light", "dark"]).length < 2) return undefined;
-  const schemes = await expectedColorSchemes(config, input.project, environment, input.easCommand ?? packageBin("eas-cli", "eas"));
+  const schemes = await expectedColorSchemes(config, input.project, environment, input.easCommand);
   const passes = schemes ? plan(schemes) : [];
   return passes.length > 1 ? passes.map(pass => [...pass]) : undefined;
 }

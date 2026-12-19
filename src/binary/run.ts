@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCiAgentSession, type CiAgentSession, type CiAgentSessionConfig } from "../capture/agent/session.js";
@@ -23,9 +23,9 @@ import { DEFAULT_ANDROID_DEVICE } from "../config/explore-config.js";
 import { DUO_PANELS } from "../contracts/capture.js";
 import { createExplorationInputs } from "../config/exploration-inputs.js";
 import { ExploreStore, getCoverage } from "../map/store.js";
-import { whoamiAccounts } from "../report/preview-deploy.js";
+import { easWhoami, whoamiAccounts } from "../shared/eas-cli.js";
 import { CiError, serializeCiError, toCiError } from "../shared/ci-errors.js";
-import { packageBin } from "../shared/package-paths.js";
+import { easCliPath } from "../shared/package-paths.js";
 import { assertDecodedPng, solidColour } from "../shared/png-evidence.js";
 import { CONTRACT, type ExploreMap, type MobilePlatform, type Platform } from "../types.js";
 import { assertEmulatorCompatible, extractIosBundle, inspectArchive, type ArchiveKind, type InspectedArchive, readArchiveIcon } from "./archive.js";
@@ -323,7 +323,7 @@ export async function exploreConnectedSession(ctx: ConnectedSessionExploration):
   const controllerKind = connectionController(connection);
   const controllerName = controllerKind === "argent" ? "Argent" : "agent-device";
   if (controllerKind === "argent") await ensureController("argent", { environment, progress: say });
-  let agentDevice: string;
+  let agentDevice: CommandRequest["command"];
   let controllerEnvironment: NodeJS.ProcessEnv;
   if (controllerKind === "argent") {
     ({ command: agentDevice, environment: controllerEnvironment } = await argentInvocation(connection, work, platform, environment, bundleId, local?.deviceId));
@@ -576,13 +576,12 @@ export async function runSessionExploration(options: SessionExploreOptions): Pro
     throw binaryError("CONTROLLER_MISMATCH", `--controller ${options.controller} was passed, but the session is driven by ${sessionController}.`,
       `Drop --controller, or start a session with \`eas simulator:start --type ${options.controller}\`.`, { sessionId: connection.sessionId });
   }
-  if (!environment.EXPO_TOKEN?.trim() && !environment.EXPO_SESSION_SECRET?.trim() && !(await easLoggedIn(runner, environment))) {
+  if (!environment.EXPO_TOKEN?.trim() && !environment.EXPO_SESSION_SECRET?.trim() && !easLoggedIn(runner, environment)) {
     throw binaryError("EXPO_LOGIN_REQUIRED", "No Expo Services login was found.", "Run `eas login` or set EXPO_TOKEN, then rerun explore:session.");
   }
+  const easBin = easCliPath();
   const work = await realpath(await mkdtemp(join(tmpdir(), "expo-explore-session-")));
   const easEnvironment = { ...baseEnvironment(environment), ...(environment.EXPO_TOKEN ? { EXPO_TOKEN: environment.EXPO_TOKEN } : {}), ...(environment.HOME ? { HOME: environment.HOME } : {}), CI: "1", EXPO_NO_TELEMETRY: "1" };
-  const easBin = packageBin("eas-cli", "eas");
-  await lstat(easBin).catch(() => { throw binaryError("EXPLORE_TOOLS_MISSING", "The EAS CLI that Explore pins is not installed.", "Reinstall @expo/explore with optional dependencies."); });
   // `eas simulator:get` insists on a project directory even though the session id is global; a placeholder is enough (no `eas init`).
   await writeFile(join(work, "package.json"), JSON.stringify({ name: DEFAULT_BINARY_PROJECT, version: "0.0.0", private: true }), { mode: 0o600 });
   await writeFile(join(work, "app.json"), JSON.stringify({ expo: { name: DEFAULT_BINARY_PROJECT, slug: DEFAULT_BINARY_PROJECT } }), { mode: 0o600 });
@@ -728,7 +727,7 @@ export async function runBinaryExploration(options: BinaryExploreOptions): Promi
   const archive = await inspectArchive(options.archive);
   assertEmulatorCompatible(archive, [emulatorAbi]);
   if (options.platform && options.platform !== archive.platform) throw binaryError("ARCHIVE_PLATFORM_MISMATCH", `The archive is an ${archive.platform} build but --platform ${options.platform} was requested.`, "Drop --platform or pass a matching archive.");
-  if (!local && !environment.EXPO_TOKEN?.trim() && !environment.EXPO_SESSION_SECRET?.trim() && !(await easLoggedIn(runner, environment))) {
+  if (!local && !environment.EXPO_TOKEN?.trim() && !environment.EXPO_SESSION_SECRET?.trim() && !easLoggedIn(runner, environment)) {
     throw binaryError("EXPO_LOGIN_REQUIRED", "No Expo Services login was found.", "Run `eas login` or set EXPO_TOKEN, then rerun explore:binary.");
   }
   const platform = archive.platform as MobilePlatform;
@@ -744,9 +743,8 @@ export async function runBinaryExploration(options: BinaryExploreOptions): Promi
   if (await store.exists()) throw binaryError("OUTPUT_NOT_EMPTY", `${outputDirectory} already holds an Explore map.`, "Pass an empty --output directory.");
   const work = await realpath(await mkdtemp(join(tmpdir(), "expo-explore-binary-")));
   const easEnvironment = { ...baseEnvironment(environment), ...(environment.EXPO_TOKEN ? { EXPO_TOKEN: environment.EXPO_TOKEN } : {}), ...(environment.HOME ? { HOME: environment.HOME } : {}), CI: "1", EXPO_NO_TELEMETRY: "1" };
-  const easBin = packageBin("eas-cli", "eas");
-  if (!local) await lstat(easBin).catch(() => { throw binaryError("EXPLORE_TOOLS_MISSING", "The EAS CLI that Explore pins is not installed.", "Reinstall @expo/explore with optional dependencies."); });
   const eas = (args: string[], timeoutMs = 5 * 60_000): CommandResult & { status: number } => {
+    const easBin = easCliPath();
     try { return { ...runner({ command: process.execPath, args: [easBin, ...args], cwd: work, environment: easEnvironment, timeoutMs }), status: 0 }; }
     catch (error) { return { stdout: "", stderr: error instanceof Error ? error.message : String(error), status: 1 }; }
   };
@@ -789,9 +787,10 @@ export async function runBinaryExploration(options: BinaryExploreOptions): Promi
         });
     } else {
       if (!owner) {
-        const who = eas(["whoami"], 60_000);
-        owner = who.status === 0 ? whoamiAccounts(who.stdout)[0] ?? "" : "";
-        if (!owner) throw binaryError("EXPO_LOGIN_REQUIRED", "Expo Services did not report an account for this login.", "Run `eas login` (or set EXPO_TOKEN) and rerun, or pass --owner.");
+        const who = easWhoami(() => eas(["whoami"], 60_000), "session");
+        if (who === null) throw binaryError("EXPO_LOGIN_REQUIRED", "No Expo Services login was found.", "Run `eas login` or set EXPO_TOKEN, then rerun explore:binary.");
+        owner = whoamiAccounts(who)[0] ?? "";
+        if (!owner) throw binaryError("EAS_WHOAMI_FAILED", "Expo Services did not report an account for this login.", "Check the accounts listed by `eas whoami`, or pass --owner.");
       }
       await writeFile(join(work, "package.json"), JSON.stringify({ name: project, version: "0.0.0", private: true }), { mode: 0o600 });
       await writeFile(join(work, "app.json"), JSON.stringify({ expo: { name: project, slug: project, owner, web: { output: "server" } } }), { mode: 0o600 });
@@ -866,13 +865,10 @@ export async function runBinaryExploration(options: BinaryExploreOptions): Promi
 function lastLine(text: string): string { return text.trim().split(/\r?\n/).filter(Boolean).at(-1) ?? ""; }
 function redactSecrets(text: string, secrets: readonly string[]): string { return secrets.reduce((value, secret) => secret ? value.split(secret).join("[REDACTED]") : value, text); }
 
-async function easLoggedIn(runner: typeof defaultRunner, environment: NodeJS.ProcessEnv): Promise<boolean> {
-  try {
-    const bin = packageBin("eas-cli", "eas");
-    await lstat(bin);
-    runner({ command: process.execPath, args: [bin, "whoami"], cwd: tmpdir(), environment: { ...baseEnvironment(environment), ...(environment.HOME ? { HOME: environment.HOME } : {}), CI: "1", EXPO_NO_TELEMETRY: "1" }, timeoutMs: 60_000 });
-    return true;
-  } catch { return false; }
+function easLoggedIn(runner: typeof defaultRunner, environment: NodeJS.ProcessEnv): boolean {
+  const bin = easCliPath();
+  return easWhoami(() => runner({ command: process.execPath, args: [bin, "whoami"], cwd: tmpdir(),
+    environment: { ...baseEnvironment(environment), ...(environment.HOME ? { HOME: environment.HOME } : {}), CI: "1", EXPO_NO_TELEMETRY: "1" }, timeoutMs: 60_000 }), "session") !== null;
 }
 
 /** Schemes the OS routes to a browser, the store, Settings, or another app: opening one hands the session away from the app under test. */

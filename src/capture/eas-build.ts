@@ -1,3 +1,4 @@
+import type { ToolCommand } from "../shared/tool-command.js";
 import { createHash } from "node:crypto";
 import { cp, lstat, realpath, mkdtemp, mkdir, writeFile, readFile, readdir, readlink, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -872,7 +873,7 @@ async function sharedHostedRepack(options: { share: RepackShare; marker: string;
 async function prepareHostedRepack(options: {
   platform: "ios" | "android";
   runner: CommandRunner;
-  easCommand: string;
+  easCommand: ToolCommand;
   project: string;
   nativeBuildId: string;
   /** The native fingerprint of that build, which keys a shared repack (hostedRepackShareKey). */
@@ -977,8 +978,8 @@ export type PreparedBuild = { buildId: string | null; app: string };
 export async function prepareExactSourceBuild(options: {
   platform?: "ios" | "android";
   runner: CommandRunner;
-  easCommand: string;
-  repackCommand: string;
+  easCommand: ToolCommand;
+  repackCommand: ToolCommand;
   project: string;
   nativeBuildId: string;
   fingerprint: string;

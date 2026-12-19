@@ -1,3 +1,4 @@
+import type { ToolCommand } from "../shared/tool-command.js";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -187,7 +188,7 @@ export async function assertLocalEmulatorCompatible(apk: string, abi: string): P
 }
 
 /** Whether agent-device would refuse a new session on an emulator serial, such as one an interrupted run left claimed. */
-export function agentDeviceRefuses(options: { runner: CommandRunner; agentDevice: string; serial: string; cwd: string; environment: NodeJS.ProcessEnv }): boolean {
+export function agentDeviceRefuses(options: { runner: CommandRunner; agentDevice: ToolCommand; serial: string; cwd: string; environment: NodeJS.ProcessEnv }): boolean {
   const status = options.runner({ command: options.agentDevice, args: ["device", "status", "--platform", "android", "--serial", options.serial, "--json"],
     cwd: options.cwd, environment: options.environment, timeoutMs: 30_000, allowFailure: true });
   let data: { devices?: { acquirable?: boolean }[] } | undefined;

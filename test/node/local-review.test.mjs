@@ -11,7 +11,7 @@ import { startLocalReportServer } from '../../dist/report/local-report-server.js
 import { loadReport } from '../../dist/report/agent-api.js';
 import { manifestBody } from '../../dist/report/preview-manifest.js';
 import { createHash } from 'node:crypto';
-import { fixture, git } from '../helpers/public-ci-fixture.mjs';
+import { fixture, git, toolName } from '../helpers/public-ci-fixture.mjs';
 import { writeCaptureObserverPackages } from '../helpers/capture-observer-fixture.mjs';
 
 async function scratch(t, prefix) {
@@ -313,10 +313,10 @@ test('Ctrl+C during a deterministic capture stops it before the next route and s
   const ctrlC = new AbortController();
   const calls = [];
   const runner = request => {
-    const name = request.command.split('/').at(-1);
+    const name = toolName(request.command);
     calls.push({ name, command: request.args[0], afterCtrlC: ctrlC.signal.aborted });
     // The first route link is opened: the person presses Ctrl+C while it loads.
-    if (/^agent-device(-|$)/.test(name) && request.args[0] === 'open' && /sample:\/\//.test(request.args[2] ?? '') && !ctrlC.signal.aborted) ctrlC.abort();
+    if (name === 'agent-device' && request.args[0] === 'open' && /sample:\/\//.test(request.args[2] ?? '') && !ctrlC.signal.aborted) ctrlC.abort();
     return f.runner(request);
   };
   let kept;
@@ -329,7 +329,7 @@ test('Ctrl+C during a deterministic capture stops it before the next route and s
   const after = calls.filter(call => call.afterCtrlC);
   assert.ok(after.some(call => call.command === 'simulator:stop'), 'its session is stopped');
   assert.equal(after.filter(call => call.command === 'simulator:start').length, 0, 'no other session starts');
-  assert.ok(after.filter(call => /^agent-device(-|$)/.test(call.name) && call.command === 'open').length <= 1, 'no further route is opened');
+  assert.ok(after.filter(call => call.name === 'agent-device' && call.command === 'open').length <= 1, 'no further route is opened');
 });
 
 test('Ctrl+C stops the review, and the checkouts are removed while its files are kept', async t => {

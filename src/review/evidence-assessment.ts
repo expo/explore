@@ -1,3 +1,4 @@
+import { toolPath, type ToolCommand } from "../shared/tool-command.js";
 import { unattributedIssue } from "../capture/health.js";
 import { appearancePairs, bundleColorSchemes, failedPassOutcome, type ColorScheme } from "../capture/appearance.js";
 import { launchSurfaceId, systemRegions as defaultSystemRegions, type SystemRegion } from "../contracts/capture.js";
@@ -554,7 +555,7 @@ export async function assessPublicEvidence(options: {
   plan: SourceCapturePlan;
   base: PublicEvidenceSide;
   head: PublicEvidenceSide;
-  agentDeviceCommand?: string;
+  agentDeviceCommand?: ToolCommand;
   profile: string;
   threshold?: number;
   timeBudgetMs?: number;
@@ -575,8 +576,9 @@ export async function assessPublicEvidence(options: {
   let visualAvailable = true;
   if (!options.measure && !useNodeDiff) {
     try {
-      // `stat` follows the npm `.bin` symlink; `lstat` would report the link itself and skip every comparison.
-      visualAvailable = Boolean(options.agentDeviceCommand) && isAbsolute(options.agentDeviceCommand!) && (await stat(options.agentDeviceCommand!)).isFile();
+      // Check the launcher's entry file. An explicit executable may also be a symlink.
+      const entry = options.agentDeviceCommand && toolPath(options.agentDeviceCommand);
+      visualAvailable = !!entry && isAbsolute(entry) && (await stat(entry)).isFile();
     } catch {
       visualAvailable = false;
     }

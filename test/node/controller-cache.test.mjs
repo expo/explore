@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { defaultRunner } from "../../dist/capture/controller.js";
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -112,15 +112,13 @@ test("the agent-device command runs the cached release with the caller's argumen
   await writeFile(join(directory, "bin/agent-device.mjs"), CLI.contents, { mode: 0o755 });
   await writeFile(join(directory, ".explore-controller.json"), "{}\n");
   const command = agentDeviceLauncher(environment);
-  assert.equal(agentDeviceLauncher(environment), command, "the command is stable");
-  assert.match(command, new RegExp(`/bin/agent-device-${AGENT_DEVICE_VERSION}-[0-9a-f]{12}$`), "the command names its release");
+  assert.deepEqual(agentDeviceLauncher(environment), command, "the command is stable");
   const mirrored = agentDeviceLauncher({ ...environment, EXPLORE_NPM_REGISTRY: "https://npm.example.com" });
-  assert.notEqual(mirrored, command, "another setup gets a command of its own instead of rewriting this one");
-  assert.match(await readFile(mirrored, "utf8"), /EXPLORE_NPM_REGISTRY='https:\/\/npm\.example\.com'/, "the mirror reaches the narrowed controller environment");
-  // The command names its cache, so a caller that narrows the environment still reaches it.
-  const run = spawnSync(command, ["snapshot", "--json", "--", "-h"], { encoding: "utf8", env: { PATH: process.env.PATH } });
-  assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout), ["snapshot", "--json", "--", "-h"]);
+  assert.notDeepEqual(mirrored, command, "another setup gets a command of its own");
+  assert.equal(mirrored.environment.EXPLORE_NPM_REGISTRY, "https://npm.example.com");
+  const args = ["snapshot", "--json", "--", "-h"];
+  const run = defaultRunner({ command, args, cwd: root, environment: { PATH: process.env.PATH } });
+  assert.deepEqual(JSON.parse(run.stdout), args);
 });
 
 test("the tool-server's shipped lockfile locks the Argent release Explore pins, and every package with an integrity", async () => {
