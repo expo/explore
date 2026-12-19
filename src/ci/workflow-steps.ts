@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { appendFile, lstat, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { compareTitle, compareUrl, projectComparePresentation, projectPullReques
   type CompareReviewPresentation, type PullRequestPresentation } from "../contracts/review.js";
 import { CiError } from "../shared/ci-errors.js";
 import { readCiReportInput } from "../report/artifact.js";
-import { TOOL_ROOT, packageBin } from "../shared/package-paths.js";
+import { TOOL_ROOT, easCliPath } from "../shared/package-paths.js";
 
 /**
  * The work the GitHub workflows used to do in inline scripts: deciding which commits a run captures and whether it
@@ -261,8 +261,10 @@ export async function cleanupAfterCapture(options: { output: string; checkouts: 
   }
   if (sessionFiles.length) {
     const script = await import(pathToFileURL(join(TOOL_ROOT, "scripts", "cleanup-ci-sessions.mjs")).href) as {
-      cleanupCiSessions(input: { sessionFiles: string[]; easCommand: string; environment: Environment }): Promise<{ stopped: string[]; failures: Array<{ code: string; message: string; nextAction: string }> }> };
-    const sessions = await script.cleanupCiSessions({ sessionFiles, easCommand: packageBin("eas-cli", "eas"), environment });
+      cleanupCiSessions(input: { sessionFiles: string[]; easCommand: string; environment: Environment;
+        runCommand: (entry: string, args: string[], options: SpawnSyncOptionsWithStringEncoding) => unknown }): Promise<{ stopped: string[]; failures: Array<{ code: string; message: string; nextAction: string }> }> };
+    const sessions = await script.cleanupCiSessions({ sessionFiles, easCommand: easCliPath(), environment,
+      runCommand: (entry, args, options) => spawnSync(process.execPath, [entry, ...args], options) });
     result.stopped.push(...sessions.stopped); result.failures.push(...sessions.failures);
   }
   for (const directory of options.checkouts) {

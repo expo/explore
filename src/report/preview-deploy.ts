@@ -18,7 +18,8 @@ import { normalizePublicReviewForReading } from "../contracts/review-validation.
 import { EXPLORATION_REPORT_KIND, type ExplorationReport } from "../contracts/standalone-report.js";
 import { compareTitleMarkdown, type CompareReviewPresentation } from "../contracts/review.js";
 import { CiError, toCiError } from "../shared/ci-errors.js";
-import { TOOL_ROOT, packageBin } from "../shared/package-paths.js";
+import { easWhoami, whoamiAccounts } from "../shared/eas-cli.js";
+import { TOOL_ROOT, easCliPath } from "../shared/package-paths.js";
 
 /**
  * `ci:deploy`: publish one token-gated Expo Hosting deployment for a packaged review.
@@ -159,14 +160,6 @@ function commandOutput(result: ReturnType<CommandRunner>, secrets: Array<string 
   let tail = lines.slice(-30).join("\n");
   for (const secret of secrets) if (secret) tail = tail.split(secret).join("***");
   return tail;
-}
-
-/** `eas whoami` has no JSON output; its account list is one `• name (Role: …)` line per account. */
-export function whoamiAccounts(stdout: string): string[] {
-  const accounts = stdout.split("\n").map(line => /^\s*[•*-]\s+([a-z0-9][a-z0-9_-]*)(?:\s+\(Role: [^)]*\))?\s*$/.exec(line)?.[1]).filter((name): name is string => !!name);
-  if (accounts.length) return accounts;
-  const single = /^\s*([a-z0-9][a-z0-9_-]*)\s*$/.exec(stdout.trim().split("\n").at(-1) ?? "")?.[1];
-  return single ? [single] : [];
 }
 
 /** The dedicated preview project: `report.preview.project`, or `<repository name>-explore`. */
@@ -516,9 +509,7 @@ async function deployReports(options: {
   const easEnvironment = { ...Object.fromEntries(Object.entries(environment).filter(([name]) => !name.startsWith("EXPLORE_PREVIEW_"))),
     CI: "1", EXPO_NO_TELEMETRY: "1" };
   // Run the pinned CLI through this Node binary: the deploy job has no node on PATH for spawned shebang scripts to rely on.
-  let eas: string;
-  try { eas = packageBin("eas-cli", "eas"); await lstat(eas); }
-  catch { throw deployError("EXPLORE_TOOLS_MISSING", "The EAS CLI that Explore pins is not installed.", "Reinstall @expo/explore with optional dependencies in the deploy job."); }
+  const eas = easCliPath();
   const work = await mkdtemp(join(tmpdir(), "explore-preview-"));
   try {
     await cp(options.exportPath, join(work, "dist"), { recursive: true });
@@ -529,12 +520,13 @@ async function deployReports(options: {
       "",
     ].join("\n"), { mode: 0o600 });
 
-    const who = run(process.execPath, [eas, "whoami"], { cwd: work, env: easEnvironment });
-    const accounts = who.status === 0 ? whoamiAccounts(who.stdout) : [];
+    const who = easWhoami(() => run(process.execPath, [eas, "whoami"], { cwd: work, env: easEnvironment }), "publication");
     // On a laptop without EXPO_TOKEN the deploy uses your `eas login`, and the messages say so.
     const login = environment.EXPO_TOKEN?.trim() ? "EXPO_TOKEN" : "Your Expo Services login";
-    if (!accounts.length) throw deployError("EAS_NOT_AUTHENTICATED", login === "EXPO_TOKEN" ? "The EAS CLI could not sign in with EXPO_TOKEN." : "You are not logged in to Expo Services.",
-      login === "EXPO_TOKEN" ? "Use a valid EXPO_TOKEN for a robot user of the app's Expo account." : "Run eas login (or set EXPO_TOKEN), then rerun.", { details: { stderr: lastLine(who.stderr) } });
+    if (who === null) throw deployError("EAS_NOT_AUTHENTICATED", login === "EXPO_TOKEN" ? "The EAS CLI could not sign in with EXPO_TOKEN." : "You are not logged in to Expo Services.",
+      login === "EXPO_TOKEN" ? "Use a valid EXPO_TOKEN for a robot user of the app's Expo account." : "Run eas login (or set EXPO_TOKEN), then rerun.");
+    const accounts = whoamiAccounts(who);
+    if (!accounts.length) throw deployError("EAS_WHOAMI_FAILED", "The EAS CLI did not report an Expo account.", "Check the accounts listed by `eas whoami`.");
     const owner = options.owner ?? (accounts.length === 1 ? accounts[0]! : undefined);
     if (!owner || !accounts.includes(owner)) throw deployError("PREVIEW_OWNER_AMBIGUOUS",
       owner ? `${login} has no access to the Expo account ${owner}.` : `${login} can deploy to several Expo accounts: ${accounts.join(", ")}.`,

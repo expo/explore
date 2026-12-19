@@ -7,7 +7,8 @@ import test from "node:test";
 import { prepareCaptureReview } from "../../dist/review/capture-review.js";
 import { createSourceCapturePlan } from "../../dist/source/capture-plan.js";
 import { writeCiReportInput, exportCiReport } from "../../dist/report/artifact.js";
-import { collectPlatformReports, deployExplorationReport, deployFixturePreview, deployLocalReports, FIXTURE_ALIAS_WAIT_MS, fixtureReports, deployPreview, previewProjectSlug, readReportZip, whoamiAccounts, zipReportDirectory } from "../../dist/report/preview-deploy.js";
+import { collectPlatformReports, deployExplorationReport, deployFixturePreview, deployLocalReports, FIXTURE_ALIAS_WAIT_MS, fixtureReports, deployPreview, previewProjectSlug, readReportZip, zipReportDirectory } from "../../dist/report/preview-deploy.js";
+import { whoamiAccounts } from "../../dist/shared/eas-cli.js";
 import { spawnSync } from "node:child_process";
 import { ZipReader, Uint8ArrayReader, TextWriter, configure } from "@zip.js/zip.js";
 import { viewerLinks } from "../../dist/report/viewer-links.js";
@@ -78,7 +79,7 @@ function easFixture({ origin = "https://acme-explore--1lcbdcpwn3.expo.app", alia
   let latestComment = existingComment;
   const calls = []; const captured = {};
   const run = (node, [bin, ...args], options) => {
-    calls.push({ node, command: bin.split("/").at(-1), args: [...args], cwd: options.cwd, env: options.env });
+    calls.push({ node, command: bin, args: [...args], cwd: options.cwd, env: options.env });
     if (args[0] === "whoami") return { status: 0, stdout: `Devin (robot) (authenticated using EXPO_TOKEN)\nAccounts:\n${accounts.map(account => `• ${account} (Role: Developer)`).join("\n")}\n`, stderr: "" };
     if (args[0] === "init") {
       captured.appJson = JSON.parse(readFileSyncUtf8(join(options.cwd, "app.json")));
@@ -168,7 +169,7 @@ test("ci:deploy seals the exact report, deploys it with the preview export, veri
   const result = await deployPreview({ inputPath, reportPath, artifactUrl, exportPath, environment: deployEnvironment, transport: eas.transport,
     run: eas.run, now: () => now, onSecret: secret => secrets.push(secret), verifyTimeoutMs: 1 });
   assert.deepEqual(eas.calls.map(call => call.args[0]), ["whoami", "init", "deploy"]);
-  assert.ok(eas.calls.every(call => call.node === process.execPath && call.command === "eas" && call.env.EXPO_TOKEN === "expo-test-token" && call.env.CI === "1"));
+  assert.ok(eas.calls.every(call => call.node === process.execPath && call.command.endsWith(join("eas-cli", "bin", "run")) && call.env.EXPO_TOKEN === "expo-test-token" && call.env.CI === "1"));
   assert.deepEqual(eas.calls[1].args, ["init", "--force", "--non-interactive", "--json"]);
   assert.deepEqual(eas.calls[2].args, ["deploy", "--json", "--non-interactive", "--export-dir", "dist"]);
   assert.deepEqual(eas.captured.appJson, { expo: { name: "explore-playground-explore", slug: "explore-playground-explore", owner: "brent-org", web: { output: "server" } } });

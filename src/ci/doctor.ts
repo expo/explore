@@ -19,7 +19,8 @@ import { assertCaptureEasProfile, assertSimulatorAvailable, repackProfileFrom, u
 import { createCiAgentSession } from "../capture/agent/session.js";
 import { readRouteEntry, type RouteEntry, type RouteEntryReport } from "./route-entry.js";
 import { LEGACY_VENDOR_DIRECTORY, OPTIONAL_WORKFLOW_FILES, WEB_WORKFLOW_FILES, WORKFLOW_FILES, ciLayout, renderWorkflow, workflowIssues, workflowTemplateDrift, workflowVersion } from "./workflow-install.js";
-import { EXPLORE_VERSION, TOOL_ROOT, packageBin } from "../shared/package-paths.js";
+import { easWhoami } from "../shared/eas-cli.js";
+import { EXPLORE_VERSION, TOOL_ROOT, easCliPath } from "../shared/package-paths.js";
 import type { Progress } from "../shared/progress.js";
 
 /** The setup steps shared by the CI quick start, the setup wizard, the explore-setup skill, and this report. */
@@ -223,20 +224,23 @@ async function localSimulatorChecks(project: string, targets: readonly ExploreCo
 }
 
 async function easChecks(project: string, config: ExploreConfig, run: DoctorRun, environment: NodeJS.ProcessEnv, simulator?: string): Promise<DoctorCheck[]> {
-  let eas: string;
-  try { eas = packageBin("eas-cli", "eas"); if (!await exists(eas)) throw new Error(); }
-  catch { return [{ step: 1, id: "eas-cli", status: "fail", code: "EXPLORE_TOOLS_MISSING",
-    message: "The EAS CLI that Explore pins is not installed.", nextAction: "Reinstall @expo/explore with optional dependencies, then rerun doctor." }]; }
   const checks: DoctorCheck[] = [];
-  const who = run(eas, ["whoami"], project);
-  if (who.status !== 0) {
+  let eas: string;
+  let who: string | null;
+  try {
+    eas = easCliPath();
+    who = easWhoami(() => run(process.execPath, [eas, "whoami"], project), "preflight");
+  } catch (error) {
+    return [fromError(1, "eas-cli", error, { code: "EAS_WHOAMI_FAILED", nextAction: "Check the EAS CLI installation and rerun doctor." })];
+  }
+  if (who === null) {
     checks.push({ step: 1, id: "eas-login", status: "fail", code: "EAS_NOT_AUTHENTICATED", message: "The EAS CLI is not signed in.",
       nextAction: `Run eas login (or export EXPO_TOKEN from ${TOKENS}), then rerun doctor.` });
     return checks;
   }
-  const account = who.stdout.split("\n").map(line => line.trim()).find(Boolean) ?? "your account";
+  const account = who.split("\n").map(line => line.trim()).find(Boolean) ?? "your account";
   checks.push({ step: 1, id: "eas-login", status: "pass", message: `Signed in to Expo as ${account}.` });
-  const info = run(eas, ["project:info"], project);
+  const info = run(process.execPath, [eas, "project:info"], project);
   checks.push(info.status === 0
     ? { step: 1, id: "eas-project", status: "pass", message: "The app is linked to an Expo Services project this account can access." }
     : { step: 1, id: "eas-project", status: "fail", code: "EAS_PROJECT_UNAVAILABLE", message: `Expo Services project check failed: ${lastLine(info.stderr || info.stdout)}`,
@@ -246,7 +250,7 @@ async function easChecks(project: string, config: ExploreConfig, run: DoctorRun,
   const local = targets.filter(target => target.capture.simulator === "local");
   if (local.length) checks.push(...await localSimulatorChecks(project, local, run, environment));
   if (local.length < targets.length) {
-    const availability = run(eas, ["simulator:availability", "--json", "--non-interactive"], project);
+    const availability = run(process.execPath, [eas, "simulator:availability", "--json", "--non-interactive"], project);
     try {
       if (availability.status !== 0) throw new Error(lastLine(availability.stderr || availability.stdout));
       assertSimulatorAvailable(availability.stdout);
@@ -260,7 +264,7 @@ async function easChecks(project: string, config: ExploreConfig, run: DoctorRun,
   for (const target of resolvedTargets(config)) {
     const { platform, easProfile, bundleId } = target.app;
     if (platform === "web") continue;
-    const resolved = run(eas, ["config", "--platform", platform, "--profile", easProfile, "--json", "--non-interactive"], project);
+    const resolved = run(process.execPath, [eas, "config", "--platform", platform, "--profile", easProfile, "--json", "--non-interactive"], project);
     if (resolved.status !== 0) {
       checks.push({ step: 2, id: "eas-profile", status: "fail", code: "EAS_CONFIG_FAILED", message: `eas config failed for profile ${easProfile} (${platform}): ${lastLine(resolved.stderr || resolved.stdout)}`,
         nextAction: "Install the app dependencies and supply any environment the app config needs, then rerun doctor." });
@@ -291,7 +295,7 @@ async function easChecks(project: string, config: ExploreConfig, run: DoctorRun,
     const names = new Set<string>();
     let listed = true;
     for (const scope of ["project", "account"]) {
-      const variables = run(eas, ["env:list", environment, "--scope", scope], project);
+      const variables = run(process.execPath, [eas, "env:list", environment, "--scope", scope], project);
       if (variables.status !== 0) { listed = false; continue; }
       for (const name of unreproducibleEasVariables(variables.stdout)) names.add(name);
     }

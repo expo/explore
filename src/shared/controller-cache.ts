@@ -6,12 +6,13 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { safeRelativePath, walkTar } from "../binary/archive.js";
+import type { ToolCommand } from "./tool-command.js";
 import { CiError } from "./ci-errors.js";
 import { AGENT_DEVICE_VERSION } from "./agent-device-version.js";
 import { ARGENT_VERSION } from "./argent-version.js";
@@ -58,27 +59,12 @@ export function controllerTarballUrl(controller: ControllerName, environment: No
   return `${registry}/${name}/-/${name.split("/").pop()}-${version}.tgz`;
 }
 
-/**
- * The command that runs agent-device: a small script in the cache that fetches the pinned release on first use and
- * then runs it with the same arguments. It names the cache, so a caller that narrows the environment (no HOME) still
- * finds it. Written synchronously, so capture options can name it before any controller call.
- */
-export function agentDeviceLauncher(environment: NodeJS.ProcessEnv = process.env): string {
-  const root = controllerCacheRoot(environment);
-  const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-  // The registry is part of the command too: controller calls run with a narrowed environment that drops it.
-  const registry = environment.EXPLORE_NPM_REGISTRY ? ` EXPLORE_NPM_REGISTRY=${quote(environment.EXPLORE_NPM_REGISTRY)}` : "";
-  const script = `#!/bin/sh\nEXPLORE_CONTROLLER_CACHE=${quote(root)}${registry} exec ${quote(process.execPath)} ${quote(LAUNCHER)} agent-device "$@"\n`;
-  // One command per pinned release and installation, so two Explore installs on a machine never swap each other's
-  // controller in the middle of a capture.
-  const digest = createHash("sha256").update(script).digest("hex").slice(0, 12);
-  const command = join(root, "bin", `agent-device-${CONTROLLER_PACKAGES["agent-device"].version}-${digest}`);
-  if (existsSync(command) && readFileSync(command, "utf8") === script) return command;
-  mkdirSync(dirname(command), { recursive: true, mode: 0o700 });
-  const temporary = `${command}.${process.pid}.${randomUUID()}`;
-  writeFileSync(temporary, script, { mode: 0o755 });
-  renameSync(temporary, command);
-  return command;
+/** Carry the cache and mirror through callers that narrow the child environment, even without HOME. */
+export function agentDeviceLauncher(environment: NodeJS.ProcessEnv = process.env): ToolCommand {
+  return { entry: LAUNCHER, args: ["agent-device"], environment: {
+    EXPLORE_CONTROLLER_CACHE: controllerCacheRoot(environment),
+    ...(environment.EXPLORE_NPM_REGISTRY ? { EXPLORE_NPM_REGISTRY: environment.EXPLORE_NPM_REGISTRY } : {}),
+  } };
 }
 
 /** A fetch killed mid-download (a timed-out controller call) leaves its staging files; clear any over an hour old. */

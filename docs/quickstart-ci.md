@@ -453,6 +453,7 @@ Read the error annotation and job summary for a stable code, affected stage, exp
 | `CONFIG_MISSING` / `APP_NOT_EXPO` | Run `expo-explore setup` in the Expo app directory, or pass `--project` |
 | `NODE_UNSUPPORTED` / `EXPLORE_TOOLS_MISSING` | Install Node.js 24.12 or newer; reinstall `@expo/explore` with optional dependencies |
 | `APP_DEPENDENCIES_MISSING` | Install the app's dependencies from its lockfile |
+| `EAS_WHOAMI_FAILED` | Run `eas whoami` in the same environment. Check your connection and any `EXPO_TOKEN` in use. If the CLI cannot start, reinstall `@expo/explore` with optional dependencies |
 | `EAS_NOT_AUTHENTICATED` / `EAS_PROJECT_UNAVAILABLE` / `EAS_CONFIG_FAILED` | Run `eas login`, link the app with `eas init` or get access, and make the app config evaluate |
 | `APP_SCHEME_MISSING` / `APP_SCHEME_MISMATCH` | Add a scheme to the Expo config and set `app.scheme` to one the capture profile builds |
 | `ROUTE_GUARD_UNPREPARED` | Screens behind source redirects start in the app's initial state: add setup steps that establish the state they need, or confirm the redirect is intended |

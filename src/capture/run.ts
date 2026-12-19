@@ -1,3 +1,4 @@
+import type { ToolCommand } from "../shared/tool-command.js";
 import { restoreFrames } from "./restore-frames.js";
 import { appearanceArgs, argentColorSchemes, bundleColorSchemes, mergeSchemeOutcomes, resolveColorSchemes, routeIdOfScreen, schemeScreenId, type AppearanceSetting, type ColorScheme } from "./appearance.js";
 import { assertNoCaptureHealthIssues, capturedEvidenceInDoubt, captureHealthIssues, partitionCaptureHealthIssues } from "./health.js";
@@ -44,7 +45,7 @@ export { runAgentControllerCommand, controllerCommandFailure, runControllerRead,
 export type { ControllerReadRecovery } from "./controller.js";
 export { captureDeepLink, capturePlannedRoutes } from "./route-capture.js";
 
-export type CommandRequest = { command: string; args: string[]; cwd: string; environment: NodeJS.ProcessEnv; timeoutMs?: number; allowFailure?: boolean };
+export type CommandRequest = { command: ToolCommand; args: string[]; cwd: string; environment: NodeJS.ProcessEnv; timeoutMs?: number; allowFailure?: boolean };
 export type CommandResult = { stdout: string; stderr: string };
 export type CommandRunner = (request: CommandRequest) => CommandResult;
 export type CaptureSetupStep = CaptureSetupAction;
@@ -62,7 +63,7 @@ export type CiMapOptions = {
   environment?: NodeJS.ProcessEnv; runner?: CommandRunner; now?: () => number; fetch?: typeof fetch;
   /** Host-side pause used while a controller read is resent; tests pair it with `now` so recovery waits are not real time. */
   sleep?: (milliseconds: number) => void;
-  easCommand: string; repackCommand: string; agentDeviceCommand: string;
+  easCommand: ToolCommand; repackCommand: ToolCommand; agentDeviceCommand: ToolCommand;
   /** The device controller Expo Services starts on the session; agent-device unless the config chose Argent. */
   controller?: "agent-device" | "argent";
   /** A foldable's pose (device.pose), set with the controller's `fold` before anything is captured. */

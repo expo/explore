@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CiError } from "./ci-errors.js";
 
 const require = createRequire(import.meta.url);
 
@@ -24,7 +25,12 @@ export function packageFile(name: string, path: string): string {
   return join(modulesDirectory(name), name, path);
 }
 
-/** The executable npm links for a dependency's bin. */
-export function packageBin(name: string, bin: string): string {
-  return join(modulesDirectory(name), ".bin", bin);
+/** Node needs the installed JavaScript entry. Windows package managers put shell shims or executables in .bin. */
+export function easCliPath(): string {
+  try {
+    const entry = packageFile("eas-cli", "bin/run");
+    if (existsSync(entry)) return entry;
+  } catch { /* The optional dependency was omitted. */ }
+  throw new CiError({ code: "EXPLORE_TOOLS_MISSING", stage: "preflight", message: "The EAS CLI that Explore pins is not installed.",
+    nextAction: "Reinstall @expo/explore with optional dependencies." });
 }
